@@ -81,7 +81,17 @@ func TestExpenseRepository(t *testing.T) {
 	assert.Len(t, list, 2)
 	assert.Equal(t, "2026-09-20", list[0].Date) // ORDER BY date DESC
 
-	items, err := repo.SummaryByPeriod(ctx, "2026-09-01", "2026-09-30")
+	// методы для конкурентного отчета
+	cats, err := repo.CategoriesBetween(ctx, "2026-09-01", "2026-09-30")
 	assert.NoError(t, err)
-	assert.Len(t, items, 2)
+	assert.Len(t, cats, 2)
+
+	sumEda, err := repo.SumByCategoryBetween(ctx, "еда", "2026-09-01", "2026-09-30")
+	assert.NoError(t, err)
+	assert.Equal(t, 1500.50, sumEda)
+
+	// вне интервала - 0
+	sumOut, err := repo.SumByCategoryBetween(ctx, "еда", "2026-10-01", "2026-10-31")
+	assert.NoError(t, err)
+	assert.Equal(t, 0.0, sumOut)
 }

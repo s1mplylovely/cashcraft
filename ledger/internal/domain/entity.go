@@ -20,11 +20,6 @@ type Budget struct {
 	Period   string // "месяц"/"год"
 }
 
-type ReportItem struct {
-	Category string  `json:"category"`
-	Total    float64 `json:"total"`
-}
-
 var (
 	ErrZeroAmount = errors.New("сумма транзакции не может быть 0")
 	ErrNegativeAmount = errors.New("сумма транзакции не может быть отрицательной")

@@ -114,7 +114,7 @@ Gateway запущен на :8080
 - GET /api/transactions — список транзакций
 - POST /api/budgets — создать/перезаписать бюджет
 - GET /api/budgets — список бюджетов
-- GET /api/reports/summary — отчет `SUM(amount)` по категориям; параметры `from`, `to` в формате `YYYY-MM-DD` (по умолчанию — текущий месяц)
+- GET /api/reports/summary?from=YYYY-MM-DD&to=YYYY-MM-DD — отчет `SUM(amount)` по категориям; параметры `from`, `to` (по умолчанию — текущий месяц)
 
 ## Примеры cURL для проверки работы API
 
@@ -180,6 +180,22 @@ curl -i -X POST $BASE/api/transactions \
   -d '{"amount":}'
 ```
 
+### Отчет по категориям
+
+Ответ - JSON-объект «категория → сумма расходов за период»:
+
+```bash
+curl -s "$BASE/api/reports/summary?from=2026-09-01&to=2026-09-30"
+```
+
+```json
+{"еда":1234.56,"транспорт":789.00}
+```
+
+Суммы по категориям считаются конкурентно (горутина на категорию, координация через `sync.WaitGroup`); расчет использует `ctx` запроса, поэтому таймаут/отмена прерывают SQL. Во время расчета в лог пишется легкий heartbeat (раз в ~400 мс), если он длится дольше тика. Результат кэшируется в Redis на 30 секунд.
+
+Ошибки отчета: некорректная дата — `400`; превышение таймаута/отмена — `504`.
+
 ### Эффект кеша Redis
 
 Два одинаковых запроса отчета подряд: первый считается в БД и кладётся в Redis, второй возвращается из кеша (TTL 30 секунд).
@@ -196,6 +212,19 @@ Ledger: отчет report:summary:2026-09-01:2026-09-30 — cache miss -> set (T
 Ledger: отчет report:summary:2026-09-01:2026-09-30 — cache hit
 ```
 
+## Таймауты запросов
+
+Каждый HTTP-запрос к Gateway обрабатывается под `context.WithTimeout` (middleware). Контекст пробрасывается во все обращения к БД, поэтому при истечении таймаута SQL-операции прерываются.
+
+- **Значение по умолчанию:** `2s` (константа `defaultRequestTimeout` в `gateway/internal/api/middleware.go`).
+- **Как изменить timeout:** переменная окружения `GATEWAY_TIMEOUT` в формате `time.Duration` - например, `GATEWAY_TIMEOUT=5s` или `GATEWAY_TIMEOUT=500ms`. Некорректное значение игнорируется (берется значение по умолчанию).
+- **При превышении API вернет** `504 Gateway Timeout` и JSON `{"error":"превышен таймаут обработки запроса"}`.
+
+```bash
+GATEWAY_TIMEOUT=1ms go run ./gateway
+curl -i "$BASE/api/transactions"      # 504 {"error":"превышен таймаут обработки запроса"}
+```
+
 ## Тесты
 
 - `ledger/internal/domain/entity_test.go` - валидация сущностей (`Transaction.Validate()`, `Budget.Validate()`)
@@ -209,7 +238,7 @@ Ledger: отчет report:summary:2026-09-01:2026-09-30 — cache hit
 ## Инструкция по запуску тестов
 
 ```bash
-cd app
+cd cashcraft
 
 # все тесты
 go test ./ledger/... ./gateway/...
@@ -234,6 +263,6 @@ ok      gateway/internal/api
 ## Покрытие тестами
 
 - `ledger/internal/domain/entity_test.go` - 47,1%
-- `ledger/internal/service/service_test.go` - 64,3%
-- `ledger/internal/repository/pg/pg_test.go` - 83,6%
-- `gateway/internal/api/handlers_test.go` - 77,7%
+- `ledger/internal/service/service_test.go` - 77.8%
+- `ledger/internal/repository/pg/pg_test.go` - 83,3%
+- `gateway/internal/api/handlers_test.go` - 83.5%

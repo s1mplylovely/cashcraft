@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -117,11 +118,14 @@ func (h *Handlers) reportSummary(w http.ResponseWriter, r *http.Request) {
 
 	summary, err := h.svc.GetReportSummary(r.Context(), from, to)
 	if err != nil {
-		if errors.Is(err, ledger.ErrInvalidDate) {
+		switch {
+		case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+			writeError(w, http.StatusGatewayTimeout, "превышен таймаут обработки запроса")
+		case errors.Is(err, ledger.ErrInvalidDate):
 			writeError(w, http.StatusBadRequest, err.Error())
-			return
+		default:
+			writeError(w, http.StatusInternalServerError, "internal server error")
 		}
-		writeError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
 	writeJSON(w, http.StatusOK, summary)

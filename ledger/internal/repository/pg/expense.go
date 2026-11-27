@@ -68,26 +68,34 @@ func (r *ExpenseRepository) SumByCategory(ctx context.Context, category string) 
 	return sum, nil
 }
 
-// возвращает суммы по категориям за интервал [from, to]
-func (r *ExpenseRepository) SummaryByPeriod(ctx context.Context, from, to string) ([]domain.ReportItem, error) {
-	const q = `SELECT category, SUM(amount)::float8 AS total
-	           FROM expenses
-	           WHERE date BETWEEN $1 AND $2
-	           GROUP BY category
-	           ORDER BY category`
+// возвращает DISTINCT категории с расходами в [from, to]
+func (r *ExpenseRepository) CategoriesBetween(ctx context.Context, from, to string) ([]string, error) {
+	const q = `SELECT DISTINCT category FROM expenses
+	           WHERE date BETWEEN $1 AND $2 ORDER BY category`
 	rows, err := r.db.QueryContext(ctx, q, from, to)
 	if err != nil {
-		return nil, fmt.Errorf("pg: отчёт по периоду: %w", err)
+		return nil, fmt.Errorf("pg: категории за период: %w", err)
 	}
 	defer rows.Close()
 
-	result := make([]domain.ReportItem, 0)
+	result := make([]string, 0)
 	for rows.Next() {
-		var item domain.ReportItem
-		if err := rows.Scan(&item.Category, &item.Total); err != nil {
+		var category string
+		if err := rows.Scan(&category); err != nil {
 			return nil, err
 		}
-		result = append(result, item)
+		result = append(result, category)
 	}
 	return result, rows.Err()
+}
+
+// возвращает сумму расходов по категории за [from, to]
+func (r *ExpenseRepository) SumByCategoryBetween(ctx context.Context, category, from, to string) (float64, error) {
+	const q = `SELECT COALESCE(SUM(amount), 0)::float8 FROM expenses
+	           WHERE category = $1 AND date BETWEEN $2 AND $3`
+	var sum float64
+	if err := r.db.QueryRowContext(ctx, q, category, from, to).Scan(&sum); err != nil {
+		return 0, fmt.Errorf("pg: сумма по категории за период: %w", err)
+	}
+	return sum, nil
 }

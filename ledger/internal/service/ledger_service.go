@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"sync"
 	"time"
 
 	"ledger/internal/domain"
 )
 
+// TTL кеша отчета
 const reportCacheTTL = 30 * time.Second
 
 // реализация Service
@@ -68,22 +70,22 @@ func (s *ledgerService) ListTransactions(ctx context.Context) ([]domain.Transact
 	return s.expenses.List(ctx)
 }
 
-// возвращает агрегированный отчёт за интервал [from, to], при наличии кеша
-// результат читается/пишется в Redis с TTL reportCacheTTL
-func (s *ledgerService) GetReportSummary(ctx context.Context, from, to string) (ReportSummary, error) {
+// конкурентно считает суммы расходов по категориям за интервал [from, to]
+// и возвращает {категория: сумма}
+func (s *ledgerService) GetReportSummary(ctx context.Context, from, to string) (map[string]float64, error) {
 	if _, err := time.Parse("2006-01-02", from); err != nil {
-		return ReportSummary{}, fmt.Errorf("%w: from=%q", domain.ErrInvalidDate, from)
+		return nil, fmt.Errorf("%w: from=%q", domain.ErrInvalidDate, from)
 	}
 	if _, err := time.Parse("2006-01-02", to); err != nil {
-		return ReportSummary{}, fmt.Errorf("%w: to=%q", domain.ErrInvalidDate, to)
+		return nil, fmt.Errorf("%w: to=%q", domain.ErrInvalidDate, to)
 	}
 
 	key := fmt.Sprintf("report:summary:%s:%s", from, to)
 
-	// cache hit
+	// cache hit?
 	if s.cache != nil {
 		if data, err := s.cache.Get(ctx, key); err == nil && data != nil {
-			var cached ReportSummary
+			var cached map[string]float64
 			if json.Unmarshal(data, &cached) == nil {
 				log.Printf("Ledger: отчет %s — cache hit", key)
 				return cached, nil
@@ -91,26 +93,83 @@ func (s *ledgerService) GetReportSummary(ctx context.Context, from, to string) (
 		}
 	}
 
-	// cache miss -> считаем через репозиторий
-	items, err := s.expenses.SummaryByPeriod(ctx, from, to)
+	// список категорий за период
+	categories, err := s.expenses.CategoriesBetween(ctx, from, to)
 	if err != nil {
-		return ReportSummary{}, err
+		return nil, err
 	}
-	summary := ReportSummary{From: from, To: to, Items: items}
-	if summary.Items == nil {
-		summary.Items = []domain.ReportItem{}
+
+	// heartbeat на время расчета
+	stopHeartbeat := startHeartbeat(ctx)
+	defer stopHeartbeat()
+
+	// по горутине на категорию; результаты - в индексированные срезы (без гонок)
+	sums := make([]float64, len(categories))
+	errs := make([]error, len(categories))
+	var wg sync.WaitGroup
+	for i, category := range categories {
+		wg.Add(1)
+		go func(i int, category string) {
+			defer wg.Done()
+			// обращение к БД использует ctx: отмена прерывает SQL
+			sum, err := s.expenses.SumByCategoryBetween(ctx, category, from, to)
+			sums[i] = sum
+			errs[i] = err
+		}(i, category)
 	}
-	for _, it := range items {
-		summary.Total += it.Total
+	wg.Wait()
+	stopHeartbeat()
+
+	// отмена/таймаут во время расчета
+	if err := ctx.Err(); err != nil {
+		log.Printf("Ledger: расчет отчета %s прерван по ctx: %v", key, err)
+		return nil, err
+	}
+	for _, e := range errs {
+		if e != nil {
+			return nil, e
+		}
+	}
+
+	// объединяем результаты в одном месте
+	result := make(map[string]float64, len(categories))
+	for i, category := range categories {
+		result[category] = sums[i]
 	}
 
 	// cache set
 	if s.cache != nil {
-		if data, err := json.Marshal(summary); err == nil {
+		if data, err := json.Marshal(result); err == nil {
 			if err := s.cache.Set(ctx, key, data, reportCacheTTL); err == nil {
-				log.Printf("Ledger: отчет %s — cache miss → set (TTL %s)", key, reportCacheTTL)
+				log.Printf("Ledger: отчёт %s — cache miss → set (TTL %s)", key, reportCacheTTL)
 			}
 		}
 	}
-	return summary, nil
+	return result, nil
+}
+
+// Запускает фоновую горутину, которая раз в ~400 мс пишет в лог короткое сообщение о том,
+// что идет расчет. Горутина завершается по вызову stop() или по отмене ctx.
+func startHeartbeat(ctx context.Context) (stop func()) {
+	log.Printf("Ledger: heartbeat запущен")
+	done := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(400 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				log.Printf("Ledger: heartbeat остановлен по ctx.Done(): %v", ctx.Err())
+				return
+			case <-done:
+				log.Printf("Ledger: heartbeat остановлен вызовом stop()")
+				return
+			case <-ticker.C:
+				log.Printf("Ledger: идет расчет отчета...")
+			}
+		}
+	}()
+	var once sync.Once
+	// возвращает идемпотентную функцию остановки
+	return func() { once.Do(func() { close(done) }) }
 }

@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"gateway/internal/assert"
 	"ledger"
@@ -64,19 +65,20 @@ func (s *fakeService) ListTransactions(_ context.Context) ([]ledger.Transaction,
 	return s.txs, nil
 }
 
-func (s *fakeService) GetReportSummary(_ context.Context, from, to string) (ledger.ReportSummary, error) {
+func (s *fakeService) GetReportSummary(_ context.Context, from, to string) (map[string]float64, error) {
+	if _, err := time.Parse("2006-01-02", from); err != nil {
+		return nil, ledger.ErrInvalidDate
+	}
+	if _, err := time.Parse("2006-01-02", to); err != nil {
+		return nil, ledger.ErrInvalidDate
+	}
 	byCat := map[string]float64{}
 	for _, t := range s.txs {
 		if t.Date >= from && t.Date <= to {
 			byCat[t.Category] += t.Amount
 		}
 	}
-	summary := ledger.ReportSummary{From: from, To: to, Items: []ledger.ReportItem{}}
-	for cat, total := range byCat {
-		summary.Items = append(summary.Items, ledger.ReportItem{Category: cat, Total: total})
-		summary.Total += total
-	}
-	return summary, nil
+	return byCat, nil
 }
 
 // хелперы
@@ -191,9 +193,51 @@ func TestAPI_Transactions(t *testing.T) {
 		rec := doRequest(t, router, http.MethodGet,
 			"/api/reports/summary?from=2026-09-01&to=2026-09-30", "")
 		assert.Equal(t, http.StatusOK, rec.Code)
-		var summary ledger.ReportSummary
+		var summary map[string]float64
 		assert.NoError(t, json.Unmarshal(rec.Body.Bytes(), &summary))
-		assert.Equal(t, 1500.50, summary.Total)
-		assert.Len(t, summary.Items, 1)
+		assert.Len(t, summary, 1)
+		assert.Equal(t, 1500.50, summary["еда"])
 	})
+
+	t.Run("report_bad_date", func(t *testing.T) {
+		rec := doRequest(t, router, http.MethodGet,
+			"/api/reports/summary?from=2026-09-01&to=baddate", "")
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+	})
+}
+
+// проверяет, что медленный обработчик прерывается таймаутом и клиент
+// получает 504 с JSON-описанием
+func TestTimeoutMiddleware(t *testing.T) {
+	t.Parallel()
+
+	slow := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(500 * time.Millisecond):
+			writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+		case <-r.Context().Done():
+			// ctx отменён таймаутом — просто выходим
+		}
+	})
+
+	handler := TimeoutMiddleware(20 * time.Millisecond)(slow)
+	rec := doRequest(t, handler, http.MethodGet, "/api/reports/summary", "")
+
+	assert.Equal(t, http.StatusGatewayTimeout, rec.Code)
+	assert.Equal(t, contentTypeJSON, rec.Header().Get("Content-Type"))
+	assert.True(t, decodeError(t, rec) != "")
+}
+
+// проверяет, что быстрый обработчик отдает свой ответ
+func TestTimeoutMiddleware_Fast(t *testing.T) {
+	t.Parallel()
+
+	ok := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusCreated, map[string]string{"status": "ok"})
+	})
+	handler := TimeoutMiddleware(2 * time.Second)(ok)
+	rec := doRequest(t, handler, http.MethodGet, "/x", "")
+
+	assert.Equal(t, http.StatusCreated, rec.Code)
+	assert.Equal(t, contentTypeJSON, rec.Header().Get("Content-Type"))
 }

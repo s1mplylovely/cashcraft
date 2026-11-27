@@ -17,7 +17,8 @@ func NewRouter(svc ledger.Service) http.Handler {
 	mux.HandleFunc("/api/budgets", h.budgetsRoute)
 	mux.HandleFunc("/api/reports/summary", h.reportsSummaryRoute)
 
-	return LoggingMiddleware(mux)
+	timeout := TimeoutMiddleware(RequestTimeout())
+	return LoggingMiddleware(timeout(mux))
 }
 
 func pingHandler(w http.ResponseWriter, r *http.Request) {

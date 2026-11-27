@@ -7,20 +7,14 @@ import (
 	"ledger/internal/domain"
 )
 
-// агрегированный отчет по расходам за интервал
-type ReportSummary struct {
-	From string `json:"from"`
-	To string `json:"to"`
-	Total float64 `json:"total"`
-	Items []domain.ReportItem `json:"items"`
-}
-
 type Service interface {
 	SetBudget(ctx context.Context, b domain.Budget) error
 	ListBudgets(ctx context.Context) ([]domain.Budget, error)
 	AddTransaction(ctx context.Context, tx *domain.Transaction) error
 	ListTransactions(ctx context.Context) ([]domain.Transaction, error)
-	GetReportSummary(ctx context.Context, from, to string) (ReportSummary, error)
+	// считает суммы расходов по категориям за интервал [from, to] (конкурентно)
+	// и возвращает map {"еда": 1234.56, ...}
+	GetReportSummary(ctx context.Context, from, to string) (map[string]float64, error)
 }
 
 type Cache interface {

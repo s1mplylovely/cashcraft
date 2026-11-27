@@ -19,6 +19,9 @@ type ExpenseRepository interface {
 	List(ctx context.Context) ([]Transaction, error)
 	// возвращает сумму расходов по категории
 	SumByCategory(ctx context.Context, category string) (float64, error)
-	// возвращает суммы расходов по категориям за интервал [from, to]
-	SummaryByPeriod(ctx context.Context, from, to string) ([]ReportItem, error)
+	// возвращает различные категории, по которым есть расходы в интервале
+	// [from, to] (даты в формате YYYY-MM-DD)
+	CategoriesBetween(ctx context.Context, from, to string) ([]string, error)
+	// возвращает сумму расходов по категории за интервал [from, to]
+	SumByCategoryBetween(ctx context.Context, category, from, to string) (float64, error)
 }

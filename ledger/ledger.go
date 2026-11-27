@@ -12,14 +12,13 @@ import (
 type (
 	Transaction = domain.Transaction
 	Budget = domain.Budget
-	ReportItem = domain.ReportItem
-	ReportSummary = service.ReportSummary
 	Service = service.Service
 )
 
+// сентинелы ошибок для маппинга в HTTP-коды
 var (
 	ErrBudgetExceeded = domain.ErrBudgetExceeded
-	ErrInvalidDate    = domain.ErrInvalidDate
+	ErrInvalidDate = domain.ErrInvalidDate
 )
 
 // сообщает, что ошибка - нарушение валидации сущности (для ответа 400)

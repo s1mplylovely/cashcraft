@@ -57,18 +57,25 @@ func (r *fakeExpenseRepo) SumByCategory(_ context.Context, category string) (flo
 	}
 	return sum, nil
 }
-func (r *fakeExpenseRepo) SummaryByPeriod(_ context.Context, from, to string) ([]domain.ReportItem, error) {
-	byCat := map[string]float64{}
+func (r *fakeExpenseRepo) CategoriesBetween(_ context.Context, from, to string) ([]string, error) {
+	seen := map[string]bool{}
+	var out []string
 	for _, tx := range r.items {
-		if tx.Date >= from && tx.Date <= to { // YYYY-MM-DD сравнивается лексикографически
-			byCat[tx.Category] += tx.Amount
+		if tx.Date >= from && tx.Date <= to && !seen[tx.Category] {
+			seen[tx.Category] = true
+			out = append(out, tx.Category)
 		}
 	}
-	out := make([]domain.ReportItem, 0, len(byCat))
-	for cat, total := range byCat {
-		out = append(out, domain.ReportItem{Category: cat, Total: total})
-	}
 	return out, nil
+}
+func (r *fakeExpenseRepo) SumByCategoryBetween(_ context.Context, category, from, to string) (float64, error) {
+	var sum float64
+	for _, tx := range r.items {
+		if tx.Category == category && tx.Date >= from && tx.Date <= to {
+			sum += tx.Amount
+		}
+	}
+	return sum, nil
 }
 
 // тесты
@@ -127,14 +134,30 @@ func TestService_Report(t *testing.T) {
 	svc := New(newFakeBudgetRepo(), newFakeExpenseRepo(), nil)
 
 	_ = svc.AddTransaction(ctx, &domain.Transaction{Amount: 1500.50, Category: "еда", Date: "2026-09-19"})
-	_ = svc.AddTransaction(ctx, &domain.Transaction{Amount: 500, Category: "транспорт", Date: "2026-09-20"})
+	_ = svc.AddTransaction(ctx, &domain.Transaction{Amount: 500, Category: "еда", Date: "2026-09-20"})
+	_ = svc.AddTransaction(ctx, &domain.Transaction{Amount: 300, Category: "транспорт", Date: "2026-09-21"})
 
 	summary, err := svc.GetReportSummary(ctx, "2026-09-01", "2026-09-30")
 	assert.NoError(t, err)
-	assert.Equal(t, 2000.50, summary.Total)
-	assert.Len(t, summary.Items, 2)
+	assert.Len(t, summary, 2)
+	assert.Equal(t, 2000.50, summary["еда"])
+	assert.Equal(t, 300.0, summary["транспорт"])
 
 	// невалидная дата
 	_, err = svc.GetReportSummary(ctx, "2026-09-01", "baddate")
 	assert.ErrorIs(t, err, domain.ErrInvalidDate)
+}
+
+// проверяет, что при отмененном ctx метод возвращает ошибку контекста
+// (и не отдает результат)
+func TestService_Report_Cancelled(t *testing.T) {
+	t.Parallel()
+	svc := New(newFakeBudgetRepo(), newFakeExpenseRepo(), nil)
+	_ = svc.AddTransaction(context.Background(), &domain.Transaction{Amount: 100, Category: "еда", Date: "2026-09-19"})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // отменяем заранее
+
+	_, err := svc.GetReportSummary(ctx, "2026-09-01", "2026-09-30")
+	assert.ErrorIs(t, err, context.Canceled)
 }
