@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"time"
 
 	"ledger"
@@ -54,6 +55,39 @@ func (h *Handlers) createTransaction(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusCreated, NewTransactionResponse(tx))
+}
+
+// импортирует массив транзакций конкурентно (пул воркеров в сервисе Ledger) и возвращает сводку
+func (h *Handlers) bulkTransactions(w http.ResponseWriter, r *http.Request) {
+	var reqs []CreateTransactionRequest
+	if err := json.NewDecoder(r.Body).Decode(&reqs); err != nil {
+		writeError(w, http.StatusBadRequest, "некорректный JSON: "+err.Error())
+		return
+	}
+
+	txs := make([]ledger.Transaction, len(reqs))
+	for i, req := range reqs {
+		txs[i] = req.ToDomain()
+	}
+
+	workers := 0 // сервис возьмет значение по умолчанию
+	if v := r.URL.Query().Get("workers"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			workers = n
+		}
+	}
+
+	summary, err := h.svc.BulkImport(r.Context(), txs, workers)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			writeError(w, http.StatusGatewayTimeout, "превышен таймаут обработки запроса")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, summary)
 }
 
 func (h *Handlers) listTransactions(w http.ResponseWriter, r *http.Request) {

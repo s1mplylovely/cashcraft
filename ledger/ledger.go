@@ -13,9 +13,11 @@ type (
 	Transaction = domain.Transaction
 	Budget = domain.Budget
 	Service = service.Service
+	ImportSummary = service.ImportSummary
+	ImportError = service.ImportError
 )
 
-// сентинелы ошибок для маппинга в HTTP-коды
+// Сентинелы ошибок для маппинга в HTTP-коды.
 var (
 	ErrBudgetExceeded = domain.ErrBudgetExceeded
 	ErrInvalidDate = domain.ErrInvalidDate

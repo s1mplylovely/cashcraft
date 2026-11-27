@@ -33,6 +33,7 @@ go run ./gateway
 | POST  | `/api/budgets`           | 201 / 400 |
 | GET   | `/api/budgets`           | 200 |
 | POST  | `/api/transactions`      | 201 / 400 / 409 |
+| POST  | `/api/transactions/bulk` | 200 / 400 / 504 |
 | GET   | `/api/transactions`      | 200 |
 | GET   | `/api/reports/summary?from=YYYY-MM-DD&to=YYYY-MM-DD`   | 200 / 400 |
 
@@ -42,6 +43,7 @@ go run ./gateway
 - провал валидации (пустая категория, нулевая/отрицательная сумма, дата) -> `400`
 - превышение бюджета -> `409` `{"error":"бюджет превышен"}`
 - некорректные `from`/`to` в отчете -> `400`
+- таймаут/отмена запроса → `504` `{"error":"превышен таймаут обработки запроса"}`
 
 Все ответы — `Content-Type: application/json; charset=utf-8`
 

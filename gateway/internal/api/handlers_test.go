@@ -65,6 +65,20 @@ func (s *fakeService) ListTransactions(_ context.Context) ([]ledger.Transaction,
 	return s.txs, nil
 }
 
+func (s *fakeService) BulkImport(ctx context.Context, txs []ledger.Transaction, workers int) (ledger.ImportSummary, error) {
+	summary := ledger.ImportSummary{Errors: []ledger.ImportError{}}
+	for i := range txs {
+		tx := txs[i]
+		if err := s.AddTransaction(ctx, &tx); err != nil {
+			summary.Rejected++
+			summary.Errors = append(summary.Errors, ledger.ImportError{Index: i, Error: err.Error()})
+		} else {
+			summary.Accepted++
+		}
+	}
+	return summary, nil
+}
+
 func (s *fakeService) GetReportSummary(_ context.Context, from, to string) (map[string]float64, error) {
 	if _, err := time.Parse("2006-01-02", from); err != nil {
 		return nil, ledger.ErrInvalidDate
@@ -206,8 +220,39 @@ func TestAPI_Transactions(t *testing.T) {
 	})
 }
 
-// проверяет, что медленный обработчик прерывается таймаутом и клиент
-// получает 504 с JSON-описанием
+// проверяет пакетный импорт: 200 со сводкой даже при частичном отклонении, и 400 на некорректный JSON
+func TestAPI_BulkTransactions(t *testing.T) {
+	t.Parallel()
+	svc := newFakeService()
+	_ = svc.SetBudget(context.Background(), ledger.Budget{Category: "еда", Limit: 5000, Period: "месяц"})
+	router := NewRouter(svc)
+
+	t.Run("ok_partial", func(t *testing.T) {
+		// 1 валидный, 1 превышение бюджета, 1 невалидная сумма
+		body := `[
+			{"amount":100,"category":"еда","date":"2026-09-22"},
+			{"amount":9000,"category":"еда","date":"2026-09-22"},
+			{"amount":-1,"category":"еда","date":"2026-09-22"}
+		]`
+		rec := doRequest(t, router, http.MethodPost, "/api/transactions/bulk?workers=2", body)
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Equal(t, contentTypeJSON, rec.Header().Get("Content-Type"))
+
+		var summary ledger.ImportSummary
+		assert.NoError(t, json.Unmarshal(rec.Body.Bytes(), &summary))
+		assert.Equal(t, 1, summary.Accepted)
+		assert.Equal(t, 2, summary.Rejected)
+		assert.Len(t, summary.Errors, 2)
+	})
+
+	t.Run("bad_json", func(t *testing.T) {
+		rec := doRequest(t, router, http.MethodPost, "/api/transactions/bulk", `{"not":"array"}`)
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+		assert.True(t, strings.HasPrefix(decodeError(t, rec), "некорректный JSON"))
+	})
+}
+
+// проверяет, что медленный обработчик прерывается таймаутом и клиент получает 504 с JSON-описанием
 func TestTimeoutMiddleware(t *testing.T) {
 	t.Parallel()
 

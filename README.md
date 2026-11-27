@@ -111,6 +111,7 @@ Gateway запущен на :8080
 
 - GET /ping — проверка доступности
 - POST /api/transactions — создать транзакцию
+- POST /api/transactions/bulk — пакетный импорт (конкурентно, пул воркеров)
 - GET /api/transactions — список транзакций
 - POST /api/budgets — создать/перезаписать бюджет
 - GET /api/budgets — список бюджетов
@@ -180,7 +181,42 @@ curl -i -X POST $BASE/api/transactions \
   -d '{"amount":}'
 ```
 
+### Пакетный импорт транзакций
+
+```
+POST /api/transactions/bulk?workers=4
+```
+
+Ledger импортирует транзакции конкурентно (`jobs → пул воркеров → results`, координация через `sync.WaitGroup`) и возвращает сводку. Ответ `200 OK`, даже если часть элементов отклонена; поле `errors` содержит индексы исходных элементов и причины.
+
+**`workers`** (query, необязательный) — число воркеров. По умолчанию `4` (константа `defaultBulkWorkers` в сервисе), максимум `32`; некорректное значение игнорируется.
+
+```bash
+curl -s -X POST "$BASE/api/transactions/bulk?workers=4" \
+  -H 'Content-Type: application/json' \
+  -d '[
+    {"amount":1000,"category":"еда","description":"a","date":"2026-09-19"},
+    {"amount":-5,"category":"еда","description":"b","date":"2026-09-19"},
+    {"amount":100,"category":"","description":"c","date":"2026-09-20"}
+  ]'
+```
+
+```json
+{
+  "accepted": 1,
+  "rejected": 2,
+  "errors": [
+    {"index": 1, "error": "сумма транзакции не может быть отрицательной: -5.00"},
+    {"index": 2, "error": "категория не может быть пустой"}
+  ]
+}
+```
+
 ### Отчет по категориям
+
+```
+GET /api/reports/summary?from=YYYY-MM-DD&to=YYYY-MM-DD
+```
 
 Ответ - JSON-объект «категория → сумма расходов за период»:
 
@@ -262,7 +298,7 @@ ok      gateway/internal/api
 
 ## Покрытие тестами
 
-- `ledger/internal/domain/entity_test.go` - 47,1%
-- `ledger/internal/service/service_test.go` - 77.8%
-- `ledger/internal/repository/pg/pg_test.go` - 83,3%
+- `ledger/internal/domain/entity_test.go` - 47.1%
+- `ledger/internal/service/service_test.go` - 82.1%
+- `ledger/internal/repository/pg/pg_test.go` - 81.9%
 - `gateway/internal/api/handlers_test.go` - 83.5%

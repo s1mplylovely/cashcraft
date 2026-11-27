@@ -14,6 +14,7 @@ func NewRouter(svc ledger.Service) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ping", pingHandler)
 	mux.HandleFunc("/api/transactions", h.transactionsRoute)
+	mux.HandleFunc("/api/transactions/bulk", h.transactionsBulkRoute)
 	mux.HandleFunc("/api/budgets", h.budgetsRoute)
 	mux.HandleFunc("/api/reports/summary", h.reportsSummaryRoute)
 
@@ -35,6 +36,15 @@ func (h *Handlers) transactionsRoute(w http.ResponseWriter, r *http.Request) {
 		h.listTransactions(w, r)
 	case http.MethodPost:
 		h.createTransaction(w, r)
+	default:
+		writeError(w, http.StatusMethodNotAllowed, "недопустимый метод")
+	}
+}
+
+func (h *Handlers) transactionsBulkRoute(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodPost:
+		h.bulkTransactions(w, r)
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "недопустимый метод")
 	}

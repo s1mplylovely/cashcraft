@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"ledger/internal/domain"
@@ -14,11 +16,17 @@ import (
 // TTL кеша отчета
 const reportCacheTTL = 30 * time.Second
 
+// Параметры пула воркеров пакетного импорта
+const (
+	defaultBulkWorkers = 4
+	maxBulkWorkers = 32
+)
+
 // реализация Service
 type ledgerService struct {
-	budgets  domain.BudgetRepository
+	budgets domain.BudgetRepository
 	expenses domain.ExpenseRepository
-	cache    Cache // может быть nil (кеш выключен)
+	cache Cache // может быть nil (кеш выключен)
 }
 
 var _ Service = (*ledgerService)(nil)
@@ -122,7 +130,6 @@ func (s *ledgerService) GetReportSummary(ctx context.Context, from, to string) (
 
 	// отмена/таймаут во время расчета
 	if err := ctx.Err(); err != nil {
-		log.Printf("Ledger: расчет отчета %s прерван по ctx: %v", key, err)
 		return nil, err
 	}
 	for _, e := range errs {
@@ -172,4 +179,113 @@ func startHeartbeat(ctx context.Context) (stop func()) {
 	var once sync.Once
 	// возвращает идемпотентную функцию остановки
 	return func() { once.Do(func() { close(done) }) }
+}
+
+// задание конвейера: индекс элемента и транзакция
+type importJob struct {
+	index int
+	tx domain.Transaction
+}
+
+// результат обработки одного задания
+type importResult struct {
+	index int
+	err error // nil — успех
+}
+
+// Конкурентно импортирует транзакции через конвейер на каналах
+func (s *ledgerService) BulkImport(ctx context.Context, txs []domain.Transaction, workers int) (ImportSummary, error) {
+	summary := ImportSummary{Errors: []ImportError{}}
+	if len(txs) == 0 {
+		return summary, nil
+	}
+
+	if workers < 1 {
+		workers = defaultBulkWorkers
+	}
+	if workers > maxBulkWorkers {
+		workers = maxBulkWorkers
+	}
+	if workers > len(txs) {
+		workers = len(txs)
+	}
+
+	jobs := make(chan importJob)
+	results := make(chan importResult)
+
+	// продюсер построчно отправляет задания, затем закрывает jobs
+	go func() {
+		defer close(jobs)
+		for i := range txs {
+			select {
+			case <-ctx.Done():
+				return
+			case jobs <- importJob{index: i, tx: txs[i]}:
+			}
+		}
+	}()
+
+	// пул из workers читает jobs, валидирует, сохраняет транзакцию
+	// и шлет результат в канал results
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for job := range jobs {
+				// ранний выход при отмене/таймауте
+				select {
+				case <-ctx.Done():
+					return
+				default:
+				}
+
+				tx := job.tx // копия: воркеры не делят общий элемент
+				err := s.AddTransaction(ctx, &tx)
+
+				select {
+				case results <- importResult{index: job.index, err: err}:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}()
+	}
+
+	// закрываем results после завершения всех воркеров
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+
+	// коллектор - единственный писатель сводки → срез ошибок пополняется без гонок,
+	// счетчики — atomic.Int64
+	var accepted, rejected atomic.Int64
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for r := range results {
+			if r.err == nil {
+				accepted.Add(1)
+			} else {
+				rejected.Add(1)
+				summary.Errors = append(summary.Errors, ImportError{Index: r.index, Error: r.err.Error()})
+			}
+		}
+	}()
+	<-done
+
+	summary.Accepted = int(accepted.Load())
+	summary.Rejected = int(rejected.Load())
+	// детерминированный порядок ошибок (обработка конкурентная)
+	sort.Slice(summary.Errors, func(i, j int) bool {
+		return summary.Errors[i].Index < summary.Errors[j].Index
+	})
+
+	// воркеры проверяют ctx.Done() и прекращают работупри отмене/таймауте;
+	// тогда метод возвращает частичную сводку и ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return summary, err
+	}
+	return summary, nil
 }
