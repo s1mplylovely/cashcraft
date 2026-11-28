@@ -7,29 +7,20 @@
 
 ## Требования
 
-- Go 1.22+ (проверить: `go version`)
-- PostgreSQL 14+
-- Redis 6+
+- Docker + Docker Compose
 - [goose](https://github.com/pressly/goose) для миграций:
   `go install github.com/pressly/goose/v3/cmd/goose@latest`
+- Go 1.21+ — только для локального запуска/тестов без Docker
 
-## Запуск
+## Запуск через Docker Compose
 
-### 1. Зависимости Go
-
-Внешние модули - `github.com/jackc/pgx/v5` (драйвер PostgreSQL) и `github.com/redis/go-redis/v9` (клиент Redis)
-
-```bash
-cd cashcraft
-go work sync
-```
-
-### 2. Поднять PostgreSQL и Redis в Docker
+### 1. Поднять PostgreSQL и дождаться healthy
 
 ```bash
 cd cashcraft
-docker compose up -d    # postgres (:5432) и redis (:6379)
-docker compose ps       # проверить, что оба healthy
+docker compose up -d db
+docker compose up -d redis    # опционально Redis для кэширования
+docker compose ps             # проверить, что оба healthy
 ```
 
 Остановка и очистка:
@@ -39,9 +30,11 @@ docker compose down            # остановить контейнеры
 docker compose down -v         # остановить и удалить данные БД (том pgdata)
 ```
 
-> Если PostgreSQL не в Docker - создать базу вручную (`createdb cashapp`) и задать переменные подключения (п. 4).
+Порт проброшен на `localhost:5432`, поэтому миграции с хоста идут на `localhost`.
 
-### 3. Применить миграции (goose)
+### 2. Применить миграции (goose)
+
+Миграции лежат в `ledger/migrations/`. Применить с хоста через проброшенный порт:
 
 ```bash
 cd cashcraft
@@ -53,7 +46,29 @@ goose -dir ledger/migrations status  # статус
 goose -dir ledger/migrations down    # откатить
 ```
 
-### 4. Переменные окружения
+Будут созданы таблицы `budgets`, `expenses` и индекс `idx_expenses_category_date` по `(category, date)`.
+
+### 3. Запустить Gateway
+
+```bash
+docker compose up -d gateway            # собрать образ и запустить (:8080)
+docker compose ps                       # у gateway дождаться (healthy)
+docker compose logs -f gateway          # логи
+```
+
+Gateway подключается к БД по хосту `db` (`DATABASE_URL` задан в compose) и стартует только после того, как `db` стал healthy (`depends_on: condition: service_healthy`).
+
+### 4. Проверить эндпоинты
+
+```bash
+# снаружи (проброшенный порт):
+curl -s http://localhost:8080/ping # {"status":"pong"}
+
+# изнутри контейнера (как делает healthcheck):
+docker compose exec gateway wget -qO- http://localhost:8080/ping
+```
+
+## Переменные окружения
 
 PostgreSQL - приоритетно `DATABASE_URL`, иначе сборка DSN из частей:
 
@@ -82,7 +97,20 @@ export REDIS_ADDR="localhost:6379"
 export REDIS_DB=0
 ```
 
-### 5. Запуск
+## Запуск без Docker (локально)
+
+### Зависимости Go
+
+Внешние модули - `github.com/jackc/pgx/v5` (драйвер PostgreSQL) и `github.com/redis/go-redis/v9` (клиент Redis).
+
+```bash
+cd cashcraft
+go work sync
+```
+
+### Запуск
+
+Нужны поднятая БД и примененные миграции (можно `docker compose up -d db` + goose), затем:
 
 ```bash
 cd cashcraft

@@ -1,7 +1,7 @@
 services:
-  postgres:
+  db:
     image: postgres:17
-    container_name: cashcraft-postgres
+    container_name: cashcraft-db
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
@@ -26,6 +26,27 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+
+  gateway:
+    build:
+      context: .
+      dockerfile: gateway/Dockerfile
+    container_name: cashcraft-gateway
+    ports:
+      - "8080:8080"
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgres://postgres:postgres@db:5432/cashapp?sslmode=disable}
+      REDIS_ADDR: ${REDIS_ADDR:-redis:6379}
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/ping"]
+      interval: 60s
+      timeout: 3s
+      retries: 5
 
 volumes:
   pgdata:
