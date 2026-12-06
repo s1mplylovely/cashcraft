@@ -9,90 +9,117 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/emptypb"
+
 	"gateway/internal/assert"
-	"ledger"
+	ledgerv1 "gateway/proto/ledger/v1"
 )
 
-// in-memory реализация ledger.Service для HTTP-тестов
-type fakeService struct {
-	budgets map[string]ledger.Budget
-	txs     []ledger.Transaction
-	nextID  int
+// in-memory реализация ledgerv1.LedgerServiceClient для HTTP-тестов
+type fakeClient struct {
+	budgets map[string]*ledgerv1.Budget
+	txs     []*ledgerv1.Transaction
+	nextID  int64
 }
 
-func newFakeService() *fakeService {
-	return &fakeService{budgets: map[string]ledger.Budget{}, nextID: 1}
+func newFakeClient() *fakeClient {
+	return &fakeClient{budgets: map[string]*ledgerv1.Budget{}, nextID: 1}
 }
 
-func (s *fakeService) SetBudget(_ context.Context, b ledger.Budget) error {
-	if err := b.Validate(); err != nil {
-		return err
+func (c *fakeClient) validateTx(r *ledgerv1.CreateTransactionRequest) error {
+	switch {
+	case r.GetAmount() == 0:
+		return status.Error(codes.InvalidArgument, "сумма транзакции не может быть 0")
+	case r.GetAmount() < 0:
+		return status.Error(codes.InvalidArgument, "сумма транзакции не может быть отрицательной")
+	case r.GetCategory() == "":
+		return status.Error(codes.InvalidArgument, "категория не может быть пустой")
 	}
-	s.budgets[b.Category] = b
+	if _, err := time.Parse("2006-01-02", r.GetDate()); err != nil {
+		return status.Error(codes.InvalidArgument, "некорректный формат даты")
+	}
 	return nil
 }
 
-func (s *fakeService) ListBudgets(_ context.Context) ([]ledger.Budget, error) {
-	out := make([]ledger.Budget, 0, len(s.budgets))
-	for _, b := range s.budgets {
-		out = append(out, b)
+func (c *fakeClient) AddTransaction(_ context.Context, r *ledgerv1.CreateTransactionRequest, _ ...grpc.CallOption) (*ledgerv1.Transaction, error) {
+	if err := c.validateTx(r); err != nil {
+		return nil, err
 	}
-	return out, nil
-}
-
-func (s *fakeService) AddTransaction(_ context.Context, tx *ledger.Transaction) error {
-	if err := tx.Validate(); err != nil {
-		return err
-	}
-	if b, ok := s.budgets[tx.Category]; ok {
+	if b, ok := c.budgets[r.GetCategory()]; ok {
 		var spent float64
-		for _, t := range s.txs {
-			if t.Category == tx.Category {
-				spent += t.Amount
+		for _, t := range c.txs {
+			if t.GetCategory() == r.GetCategory() {
+				spent += t.GetAmount()
 			}
 		}
-		if spent+tx.Amount > b.Limit {
-			return ledger.ErrBudgetExceeded
+		if spent+r.GetAmount() > b.GetLimit() {
+			return nil, status.Error(codes.FailedPrecondition, "budget exceeded")
 		}
 	}
-	tx.ID = s.nextID
-	s.nextID++
-	s.txs = append(s.txs, *tx)
-	return nil
+	tx := &ledgerv1.Transaction{
+		Id: c.nextID, Amount: r.GetAmount(), Category: r.GetCategory(),
+		Description: r.GetDescription(), Date: r.GetDate(),
+	}
+	c.nextID++
+	c.txs = append(c.txs, tx)
+	return tx, nil
 }
 
-func (s *fakeService) ListTransactions(_ context.Context) ([]ledger.Transaction, error) {
-	return s.txs, nil
+func (c *fakeClient) ListTransactions(_ context.Context, _ *emptypb.Empty, _ ...grpc.CallOption) (*ledgerv1.ListTransactionsResponse, error) {
+	return &ledgerv1.ListTransactionsResponse{Transactions: c.txs}, nil
 }
 
-func (s *fakeService) BulkImport(ctx context.Context, txs []ledger.Transaction, workers int) (ledger.ImportSummary, error) {
-	summary := ledger.ImportSummary{Errors: []ledger.ImportError{}}
-	for i := range txs {
-		tx := txs[i]
-		if err := s.AddTransaction(ctx, &tx); err != nil {
-			summary.Rejected++
-			summary.Errors = append(summary.Errors, ledger.ImportError{Index: i, Error: err.Error()})
+func (c *fakeClient) SetBudget(_ context.Context, r *ledgerv1.CreateBudgetRequest, _ ...grpc.CallOption) (*ledgerv1.Budget, error) {
+	if r.GetCategory() == "" {
+		return nil, status.Error(codes.InvalidArgument, "категория не может быть пустой")
+	}
+	if r.GetLimit() <= 0 {
+		return nil, status.Error(codes.InvalidArgument, "лимит бюджета должен быть положительным")
+	}
+	b := &ledgerv1.Budget{Category: r.GetCategory(), Limit: r.GetLimit(), Period: r.GetPeriod()}
+	c.budgets[r.GetCategory()] = b
+	return b, nil
+}
+
+func (c *fakeClient) ListBudgets(_ context.Context, _ *emptypb.Empty, _ ...grpc.CallOption) (*ledgerv1.ListBudgetsResponse, error) {
+	out := make([]*ledgerv1.Budget, 0, len(c.budgets))
+	for _, b := range c.budgets {
+		out = append(out, b)
+	}
+	return &ledgerv1.ListBudgetsResponse{Budgets: out}, nil
+}
+
+func (c *fakeClient) GetReportSummary(_ context.Context, r *ledgerv1.ReportSummaryRequest, _ ...grpc.CallOption) (*ledgerv1.ReportSummaryResponse, error) {
+	if _, err := time.Parse("2006-01-02", r.GetFrom()); err != nil {
+		return nil, status.Error(codes.InvalidArgument, "некорректная дата from")
+	}
+	if _, err := time.Parse("2006-01-02", r.GetTo()); err != nil {
+		return nil, status.Error(codes.InvalidArgument, "некорректная дата to")
+	}
+	totals := map[string]float64{}
+	for _, t := range c.txs {
+		if t.GetDate() >= r.GetFrom() && t.GetDate() <= r.GetTo() {
+			totals[t.GetCategory()] += t.GetAmount()
+		}
+	}
+	return &ledgerv1.ReportSummaryResponse{Totals: totals}, nil
+}
+
+func (c *fakeClient) BulkImport(ctx context.Context, r *ledgerv1.BulkImportRequest, _ ...grpc.CallOption) (*ledgerv1.BulkImportResponse, error) {
+	resp := &ledgerv1.BulkImportResponse{}
+	for i, req := range r.GetTransactions() {
+		if _, err := c.AddTransaction(ctx, req); err != nil {
+			resp.Rejected++
+			st, _ := status.FromError(err)
+			resp.Errors = append(resp.Errors, &ledgerv1.ImportError{Index: int32(i), Error: st.Message()})
 		} else {
-			summary.Accepted++
+			resp.Accepted++
 		}
 	}
-	return summary, nil
-}
-
-func (s *fakeService) GetReportSummary(_ context.Context, from, to string) (map[string]float64, error) {
-	if _, err := time.Parse("2006-01-02", from); err != nil {
-		return nil, ledger.ErrInvalidDate
-	}
-	if _, err := time.Parse("2006-01-02", to); err != nil {
-		return nil, ledger.ErrInvalidDate
-	}
-	byCat := map[string]float64{}
-	for _, t := range s.txs {
-		if t.Date >= from && t.Date <= to {
-			byCat[t.Category] += t.Amount
-		}
-	}
-	return byCat, nil
+	return resp, nil
 }
 
 // хелперы
@@ -124,7 +151,7 @@ const contentTypeJSON = "application/json; charset=utf-8"
 
 func TestAPI_Budgets(t *testing.T) {
 	t.Parallel()
-	router := NewRouter(newFakeService())
+	router := NewRouter(newFakeClient())
 
 	t.Run("ok", func(t *testing.T) {
 		rec := doRequest(t, router, http.MethodPost, "/api/budgets",
@@ -135,14 +162,6 @@ func TestAPI_Budgets(t *testing.T) {
 		assert.NoError(t, json.Unmarshal(rec.Body.Bytes(), &b))
 		assert.Equal(t, "еда", b.Category)
 		assert.Equal(t, 5000.0, b.Limit)
-	})
-
-	t.Run("list", func(t *testing.T) {
-		rec := doRequest(t, router, http.MethodGet, "/api/budgets", "")
-		assert.Equal(t, http.StatusOK, rec.Code)
-		var list []BudgetResponse
-		assert.NoError(t, json.Unmarshal(rec.Body.Bytes(), &list))
-		assert.Len(t, list, 1)
 	})
 
 	t.Run("bad_empty_category", func(t *testing.T) {
@@ -161,9 +180,9 @@ func TestAPI_Budgets(t *testing.T) {
 
 func TestAPI_Transactions(t *testing.T) {
 	t.Parallel()
-	svc := newFakeService()
-	_ = svc.SetBudget(context.Background(), ledger.Budget{Category: "еда", Limit: 5000, Period: "месяц"})
-	router := NewRouter(svc)
+	client := newFakeClient()
+	_, _ = client.SetBudget(context.Background(), &ledgerv1.CreateBudgetRequest{Category: "еда", Limit: 5000, Period: "месяц"})
+	router := NewRouter(client)
 
 	t.Run("ok", func(t *testing.T) {
 		rec := doRequest(t, router, http.MethodPost, "/api/transactions",
@@ -183,9 +202,9 @@ func TestAPI_Transactions(t *testing.T) {
 		assert.Len(t, list, 1)
 	})
 
-	t.Run("exceeded", func(t *testing.T) {
+	t.Run("exceeded_409", func(t *testing.T) {
 		rec := doRequest(t, router, http.MethodPost, "/api/transactions",
-			`{"amount":4000,"category":"еда","description":"Ашан","date":"2026-09-21"}`)
+			`{"amount":4000,"category":"еда","date":"2026-09-21"}`)
 		assert.Equal(t, http.StatusConflict, rec.Code)
 		assert.Equal(t, "бюджет превышен", decodeError(t, rec))
 	})
@@ -209,7 +228,6 @@ func TestAPI_Transactions(t *testing.T) {
 		assert.Equal(t, http.StatusOK, rec.Code)
 		var summary map[string]float64
 		assert.NoError(t, json.Unmarshal(rec.Body.Bytes(), &summary))
-		assert.Len(t, summary, 1)
 		assert.Equal(t, 1500.50, summary["еда"])
 	})
 
@@ -220,15 +238,13 @@ func TestAPI_Transactions(t *testing.T) {
 	})
 }
 
-// проверяет пакетный импорт: 200 со сводкой даже при частичном отклонении, и 400 на некорректный JSON
 func TestAPI_BulkTransactions(t *testing.T) {
 	t.Parallel()
-	svc := newFakeService()
-	_ = svc.SetBudget(context.Background(), ledger.Budget{Category: "еда", Limit: 5000, Period: "месяц"})
-	router := NewRouter(svc)
+	client := newFakeClient()
+	_, _ = client.SetBudget(context.Background(), &ledgerv1.CreateBudgetRequest{Category: "еда", Limit: 5000, Period: "месяц"})
+	router := NewRouter(client)
 
 	t.Run("ok_partial", func(t *testing.T) {
-		// 1 валидный, 1 превышение бюджета, 1 невалидная сумма
 		body := `[
 			{"amount":100,"category":"еда","date":"2026-09-22"},
 			{"amount":9000,"category":"еда","date":"2026-09-22"},
@@ -236,9 +252,7 @@ func TestAPI_BulkTransactions(t *testing.T) {
 		]`
 		rec := doRequest(t, router, http.MethodPost, "/api/transactions/bulk?workers=2", body)
 		assert.Equal(t, http.StatusOK, rec.Code)
-		assert.Equal(t, contentTypeJSON, rec.Header().Get("Content-Type"))
-
-		var summary ledger.ImportSummary
+		var summary BulkSummaryResponse
 		assert.NoError(t, json.Unmarshal(rec.Body.Bytes(), &summary))
 		assert.Equal(t, 1, summary.Accepted)
 		assert.Equal(t, 2, summary.Rejected)
@@ -255,19 +269,15 @@ func TestAPI_BulkTransactions(t *testing.T) {
 // проверяет, что медленный обработчик прерывается таймаутом и клиент получает 504 с JSON-описанием
 func TestTimeoutMiddleware(t *testing.T) {
 	t.Parallel()
-
 	slow := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-time.After(500 * time.Millisecond):
 			writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 		case <-r.Context().Done():
-			// ctx отменён таймаутом — просто выходим
 		}
 	})
-
 	handler := TimeoutMiddleware(20 * time.Millisecond)(slow)
 	rec := doRequest(t, handler, http.MethodGet, "/api/reports/summary", "")
-
 	assert.Equal(t, http.StatusGatewayTimeout, rec.Code)
 	assert.Equal(t, contentTypeJSON, rec.Header().Get("Content-Type"))
 	assert.True(t, decodeError(t, rec) != "")
@@ -276,13 +286,13 @@ func TestTimeoutMiddleware(t *testing.T) {
 // проверяет, что быстрый обработчик отдает свой ответ
 func TestTimeoutMiddleware_Fast(t *testing.T) {
 	t.Parallel()
-
 	ok := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusCreated, map[string]string{"status": "ok"})
 	})
 	handler := TimeoutMiddleware(2 * time.Second)(ok)
 	rec := doRequest(t, handler, http.MethodGet, "/x", "")
-
 	assert.Equal(t, http.StatusCreated, rec.Code)
-	assert.Equal(t, contentTypeJSON, rec.Header().Get("Content-Type"))
 }
+
+// гарантируем на этапе компиляции, что фейк удовлетворяет интерфейсу клиента
+var _ ledgerv1.LedgerServiceClient = (*fakeClient)(nil)

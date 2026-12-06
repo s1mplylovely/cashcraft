@@ -1,3 +1,6 @@
 .env
 .vscode/*
 cover.html
+/bin/
+*.test
+go.work.sum

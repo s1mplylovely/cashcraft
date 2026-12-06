@@ -1,35 +1,51 @@
 package api
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"strconv"
 	"time"
 
-	"ledger"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/emptypb"
+
+	ledgerv1 "gateway/proto/ledger/v1"
 )
 
-// зависимость от прикладного сервиса (интерфейс)
 type Handlers struct {
-	svc ledger.Service
+	client ledgerv1.LedgerServiceClient
 }
 
-func NewHandlers(svc ledger.Service) *Handlers {
-	return &Handlers{svc: svc}
+func NewHandlers(client ledgerv1.LedgerServiceClient) *Handlers {
+	return &Handlers{client: client}
 }
 
-func writeJSON(w http.ResponseWriter, status int, data any) {
+func writeJSON(w http.ResponseWriter, statusCode int, data any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
+	w.WriteHeader(statusCode)
 	if data != nil {
 		_ = json.NewEncoder(w).Encode(data)
 	}
 }
 
-func writeError(w http.ResponseWriter, status int, msg string) {
-	writeJSON(w, status, map[string]string{"error": msg})
+func writeError(w http.ResponseWriter, statusCode int, msg string) {
+	writeJSON(w, statusCode, map[string]string{"error": msg})
+}
+
+// переводит gRPC-статус в HTTP-код и JSON-ошибку
+func writeGRPCError(w http.ResponseWriter, err error) {
+	st, _ := status.FromError(err)
+	switch st.Code() {
+	case codes.InvalidArgument:
+		writeError(w, http.StatusBadRequest, st.Message())
+	case codes.FailedPrecondition, codes.Aborted:
+		writeError(w, http.StatusConflict, "бюджет превышен")
+	case codes.DeadlineExceeded, codes.Canceled:
+		writeError(w, http.StatusGatewayTimeout, "превышен таймаут обработки запроса")
+	default:
+		writeError(w, http.StatusInternalServerError, "internal server error")
+	}
 }
 
 func (h *Handlers) createTransaction(w http.ResponseWriter, r *http.Request) {
@@ -38,69 +54,54 @@ func (h *Handlers) createTransaction(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "некорректный JSON: "+err.Error())
 		return
 	}
-
-	tx := req.ToDomain()
-
-	// валидация и бизнес-правило — внутри сервиса; здесь только маппинг в HTTP
-	if err := h.svc.AddTransaction(r.Context(), &tx); err != nil {
-		switch {
-		case errors.Is(err, ledger.ErrBudgetExceeded):
-			writeError(w, http.StatusConflict, "бюджет превышен")
-		case ledger.IsValidationError(err):
-			writeError(w, http.StatusBadRequest, err.Error())
-		default:
-			writeError(w, http.StatusInternalServerError, "internal server error")
-		}
+	tx, err := h.client.AddTransaction(r.Context(), req.ToProto())
+	if err != nil {
+		writeGRPCError(w, err)
 		return
 	}
-
 	writeJSON(w, http.StatusCreated, NewTransactionResponse(tx))
 }
 
-// импортирует массив транзакций конкурентно (пул воркеров в сервисе Ledger) и возвращает сводку
 func (h *Handlers) bulkTransactions(w http.ResponseWriter, r *http.Request) {
 	var reqs []CreateTransactionRequest
 	if err := json.NewDecoder(r.Body).Decode(&reqs); err != nil {
 		writeError(w, http.StatusBadRequest, "некорректный JSON: "+err.Error())
 		return
 	}
-
-	txs := make([]ledger.Transaction, len(reqs))
+	pbReqs := make([]*ledgerv1.CreateTransactionRequest, len(reqs))
 	for i, req := range reqs {
-		txs[i] = req.ToDomain()
+		pbReqs[i] = req.ToProto()
 	}
 
-	workers := 0 // сервис возьмет значение по умолчанию
+	workers := 0
 	if v := r.URL.Query().Get("workers"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			workers = n
 		}
 	}
 
-	summary, err := h.svc.BulkImport(r.Context(), txs, workers)
+	resp, err := h.client.BulkImport(r.Context(), &ledgerv1.BulkImportRequest{
+		Transactions: pbReqs,
+		Workers:      int32(workers),
+	})
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			writeError(w, http.StatusGatewayTimeout, "превышен таймаут обработки запроса")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "internal server error")
+		writeGRPCError(w, err)
 		return
 	}
-
-	writeJSON(w, http.StatusOK, summary)
+	writeJSON(w, http.StatusOK, NewBulkSummaryResponse(resp))
 }
 
 func (h *Handlers) listTransactions(w http.ResponseWriter, r *http.Request) {
-	list, err := h.svc.ListTransactions(r.Context())
+	resp, err := h.client.ListTransactions(r.Context(), &emptypb.Empty{})
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal server error")
+		writeGRPCError(w, err)
 		return
 	}
-	resp := make([]TransactionResponse, 0, len(list))
-	for _, tx := range list {
-		resp = append(resp, NewTransactionResponse(tx))
+	out := make([]TransactionResponse, 0, len(resp.GetTransactions()))
+	for _, tx := range resp.GetTransactions() {
+		out = append(out, NewTransactionResponse(tx))
 	}
-	writeJSON(w, http.StatusOK, resp)
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (h *Handlers) createBudget(w http.ResponseWriter, r *http.Request) {
@@ -109,32 +110,25 @@ func (h *Handlers) createBudget(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "некорректный JSON: "+err.Error())
 		return
 	}
-
-	b := req.ToDomain()
-
-	if err := h.svc.SetBudget(r.Context(), b); err != nil {
-		if ledger.IsValidationError(err) {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "internal server error")
+	b, err := h.client.SetBudget(r.Context(), req.ToProto())
+	if err != nil {
+		writeGRPCError(w, err)
 		return
 	}
-
 	writeJSON(w, http.StatusCreated, NewBudgetResponse(b))
 }
 
 func (h *Handlers) listBudgets(w http.ResponseWriter, r *http.Request) {
-	list, err := h.svc.ListBudgets(r.Context())
+	resp, err := h.client.ListBudgets(r.Context(), &emptypb.Empty{})
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal server error")
+		writeGRPCError(w, err)
 		return
 	}
-	resp := make([]BudgetResponse, 0, len(list))
-	for _, b := range list {
-		resp = append(resp, NewBudgetResponse(b))
+	out := make([]BudgetResponse, 0, len(resp.GetBudgets()))
+	for _, b := range resp.GetBudgets() {
+		out = append(out, NewBudgetResponse(b))
 	}
-	writeJSON(w, http.StatusOK, resp)
+	writeJSON(w, http.StatusOK, out)
 }
 
 // отдает агрегированный отчёт за интервал [from, to];
@@ -150,17 +144,10 @@ func (h *Handlers) reportSummary(w http.ResponseWriter, r *http.Request) {
 		to = now.Format("2006-01-02")
 	}
 
-	summary, err := h.svc.GetReportSummary(r.Context(), from, to)
+	resp, err := h.client.GetReportSummary(r.Context(), &ledgerv1.ReportSummaryRequest{From: from, To: to})
 	if err != nil {
-		switch {
-		case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
-			writeError(w, http.StatusGatewayTimeout, "превышен таймаут обработки запроса")
-		case errors.Is(err, ledger.ErrInvalidDate):
-			writeError(w, http.StatusBadRequest, err.Error())
-		default:
-			writeError(w, http.StatusInternalServerError, "internal server error")
-		}
+		writeGRPCError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, summary)
+	writeJSON(w, http.StatusOK, resp.GetTotals())
 }

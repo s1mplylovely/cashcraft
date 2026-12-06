@@ -1,28 +1,16 @@
 # gateway
 
-HTTP API CashCraft на `:8080`. Зависит только от интерфейса сервиса `ledger.Service` и фабрики `ledger.New` (пакет `ledger`).
+HTTP API CashCraft на `:8080`. **gRPC-клиент** Ledger.
 
 ## Инициализация сервиса
 
-На старте `main` получает готовый сервис через фабрику и передает его в конструктор HTTP-обработчиков:
+На старте `main` создает gRPC-клиент по адресу из `LEDGER_ADDR` (в compose - `ledger:50051`, локально - `localhost:50051`) и передает его в конструктор обработчиков:
 
 ```go
-svc, closeFn, err := ledger.New(ctx)   // фабрика сама открывает БД/Redis
-if err != nil {
-    log.Fatalf("Gateway: не удалось инициализировать Ledger: %v", err)
-}
-defer closeFn()                        // освобождение ресурсов при выходе
-
-http.ListenAndServe(":8080", api.NewRouter(svc))
-```
-
-`api.NewRouter(svc)` создаёт `Handlers{svc}`; каждый обработчик вызывает методы сервиса (`svc.SetBudget`, `svc.AddTransaction`, …). Детали хранения скрыты за интерфейсом.
-
-## Запуск
-
-```bash
-cd app
-go run ./gateway
+conn, _ := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+defer conn.Close()
+client := ledgerv1.NewLedgerServiceClient(conn)
+http.ListenAndServe(":8080", api.NewRouter(client))
 ```
 
 ## Эндпоинты
@@ -37,15 +25,18 @@ go run ./gateway
 | GET   | `/api/transactions`      | 200 |
 | GET   | `/api/reports/summary?from=YYYY-MM-DD&to=YYYY-MM-DD`   | 200 / 400 |
 
-### Маппинг ошибок
+## Маппинг gRPC-кодов в HTTP
 
-- невалидный JSON -> `400` `{"error":"некорректный JSON: ..."}`
-- провал валидации (пустая категория, нулевая/отрицательная сумма, дата) -> `400`
-- превышение бюджета -> `409` `{"error":"бюджет превышен"}`
-- некорректные `from`/`to` в отчете -> `400`
-- таймаут/отмена запроса → `504` `{"error":"превышен таймаут обработки запроса"}`
+Обработчики переводят gRPC-статус в HTTP:
 
-Все ответы — `Content-Type: application/json; charset=utf-8`
+| gRPC код                         | HTTP | Тело |
+|----------------------------------|------|------|
+| `InvalidArgument`                | 400  | `{"error":"<сообщение>"}` |
+| `FailedPrecondition` / `Aborted` | 409  | `{"error":"бюджет превышен"}` |
+| `DeadlineExceeded` / `Canceled`  | 504  | `{"error":"превышен таймаут обработки запроса"}` |
+| прочие                           | 500  | `{"error":"internal server error"}` |
+
+Публикация стенда на VM — см. [`README_DEPLOY.md`](README_DEPLOY.md).
 
 ### Отчет
 

@@ -3,13 +3,12 @@ package api
 import (
 	"net/http"
 
-	"ledger"
+	ledgerv1 "gateway/proto/ledger/v1"
 )
 
-// собирает маршрутизатор поверх прикладного сервиса; обработчики
-// получают сервис через конструктор NewHandlers
-func NewRouter(svc ledger.Service) http.Handler {
-	h := NewHandlers(svc)
+// собирает маршрутизатор поверх gRPC-клиента Ledger
+func NewRouter(client ledgerv1.LedgerServiceClient) http.Handler {
+	h := NewHandlers(client)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ping", pingHandler)

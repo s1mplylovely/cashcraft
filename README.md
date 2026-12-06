@@ -1,74 +1,34 @@
 # CashCraft
 
-Сервисы **Ledger** и **Gateway** в одном workspace (`go.work`):
+Сервисы **Ledger** и **Gateway**:
 
-- **ledger** — доменная логика и работа с хранилищем; данные хранятся в PostgreSQL, отчеты и список бюджетов кэшируются в Redis с коротким TTL
-- **gateway** — HTTP API (`:8080`)
+- **ledger** (gRPC-сервер бизнес-логики) — доменная логика и работа с хранилищем; данные хранятся в PostgreSQL, отчеты и список бюджетов кэшируются в Redis с коротким TTL
+- **gateway** (gRPC-клиент Ledger) — HTTP API (`:8080`)
+
+```
+HTTP  ─▶  gateway (gRPC-клиент)  ─gRPC(:50051)─▶  ledger (gRPC-сервер)  ─▶  PostgreSQL / Redis
+```
+
+Подробнее — [`ledger/README.md`](ledger/README.md), [`gateway/README.md`](gateway/README.md).
 
 ## Требования
 
 - Docker + Docker Compose
 - [goose](https://github.com/pressly/goose) для миграций:
   `go install github.com/pressly/goose/v3/cmd/goose@latest`
-- Go 1.21+ — только для локального запуска/тестов без Docker
-
-## Запуск через Docker Compose
-
-### 1. Поднять PostgreSQL и дождаться healthy
-
-```bash
-cd cashcraft
-docker compose up -d db
-docker compose up -d redis    # опционально Redis для кэширования
-docker compose ps             # проверить, что оба healthy
-```
-
-Остановка и очистка:
-
-```bash
-docker compose down            # остановить контейнеры
-docker compose down -v         # остановить и удалить данные БД (том pgdata)
-```
-
-Порт проброшен на `localhost:5432`, поэтому миграции с хоста идут на `localhost`.
-
-### 2. Применить миграции (goose)
-
-Миграции лежат в `ledger/migrations/`. Применить с хоста через проброшенный порт:
-
-```bash
-cd cashcraft
-export GOOSE_DRIVER=postgres
-export GOOSE_DBSTRING="postgres://postgres:postgres@localhost:5432/cashapp?sslmode=disable"
-
-goose -dir ledger/migrations up      # накатить
-goose -dir ledger/migrations status  # статус
-goose -dir ledger/migrations down    # откатить
-```
-
-Будут созданы таблицы `budgets`, `expenses` и индекс `idx_expenses_category_date` по `(category, date)`.
-
-### 3. Запустить Gateway
-
-```bash
-docker compose up -d gateway            # собрать образ и запустить (:8080)
-docker compose ps                       # у gateway дождаться (healthy)
-docker compose logs -f gateway          # логи
-```
-
-Gateway подключается к БД по хосту `db` (`DATABASE_URL` задан в compose) и стартует только после того, как `db` стал healthy (`depends_on: condition: service_healthy`).
-
-### 4. Проверить эндпоинты
-
-```bash
-# снаружи (проброшенный порт):
-curl -s http://localhost:8080/ping # {"status":"pong"}
-
-# изнутри контейнера (как делает healthcheck):
-docker compose exec gateway wget -qO- http://localhost:8080/ping
-```
+- Go 1.22+ — только для локальной сборки/тестов и генерации proto (директива `go 1.22.7`, образ сборки `golang:1.22-alpine`)
 
 ## Переменные окружения
+
+Все настройки берутся из `.env` (скопируйте из `.env.example`). `docker-compose.yml` читает их через интерполяцию `${VAR}`.
+
+| Переменная     | По умолчанию | Назначение                       |
+|----------------|--------------|----------------------------------|
+| `GOOSE_DBSTRING`  | `postgres://…@localhost:5432/cashapp?sslmode=disable`| DSN миграций goose **с хоста** |
+| `GRPC_PORT`       | `50051`                                              | порт gRPC-сервера Ledger       |
+| `LEDGER_ADDR`     | `ledger:50051` (локально `localhost:50051`)          | адрес Ledger для Gateway       |
+| `GATEWAY_PORT`    | `8080`                                               | проброс HTTP-порта Gateway     |
+| `GATEWAY_TIMEOUT` | `2s`                                                 | таймаут обработки HTTP-запроса |
 
 PostgreSQL - приоритетно `DATABASE_URL`, иначе сборка DSN из частей:
 
@@ -89,51 +49,86 @@ Redis:
 | `REDIS_DB`       | `0`              | номер БД Redis        |
 | `REDIS_PASSWORD` | —                | пароль (опционально)  |
 
-Пример:
+## Генерация gRPC-кода (proto)
+
+Контракт: [`proto/ledger/v1/ledger.proto`](proto/ledger/v1/ledger.proto).
+Код генерируется в оба модуля (`ledger/proto/...` и `gateway/proto/...`).
 
 ```bash
-export DATABASE_URL="postgres://postgres:postgres@localhost:5432/cashapp?sslmode=disable"
-export REDIS_ADDR="localhost:6379"
-export REDIS_DB=0
+go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
+go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
+make proto # protoc в оба модуля (нужен установленный protoc)
 ```
 
-## Запуск без Docker (локально)
+## Контейнеризация
 
-### Зависимости Go
+- `ledger/Dockerfile` — multi-stage образ gRPC-сервера (`cmd/server`), контекст сборки `./ledger`, порт `50051` (наружу в compose не публикуется).
+- `gateway/Dockerfile` — multi-stage образ HTTP API, контекст `./gateway`, порт `8080`.
+- Оба образа статические (`CGO_ENABLED=0 -ldflags "-s -w"`) на `alpine:latest`.
+- `docker-compose.yml` — сервисы `db`, `redis`, `ledger`, `gateway`; внутри сети compose хосты — имена сервисов (`db`, `redis`, `ledger`).
 
-Внешние модули - `github.com/jackc/pgx/v5` (драйвер PostgreSQL) и `github.com/redis/go-redis/v9` (клиент Redis).
+## Зависимости Go (для локального запуска без Docker)
+
+Внешние модули — `github.com/jackc/pgx/v5` (драйвер PostgreSQL) и `github.com/redis/go-redis/v9` (клиент Redis).
 
 ```bash
 cd cashcraft
-go work sync
+go work sync # синхронизировать workspace
 ```
 
-### Запуск
+## Запуск через Docker Compose (make + .env)
+
+```bash
+cd cashcraft
+cp .env.example .env        # заполнить значения при необходимости
+
+docker compose up -d db     # поднять БД (дождаться healthy: docker compose ps)
+make migrate-up             # применить миграции к БД (goose, DSN из .env)
+make compose-up             # поднять db + redis + ledger + gateway
+
+# проверки:
+curl http://localhost:8080/ping           # {"status":"pong"}
+curl http://localhost:8080/api/transactions
+```
+
+Цели Makefile: `make build` (бинари gateway+ledger), `make test`, `make migrate-up` / `make migrate-down`, `make compose-up` / `make compose-down`, `make logs` (логи gateway+db), `make proto` (генерация из `.proto`).
+
+### Отдельная сборка образов (без compose)
+
+```bash
+docker build -t cashcraft-ledger ./ledger       # gRPC-сервер
+docker build -t cashcraft-gateway ./gateway      # HTTP API
+```
+
+## Запуск без Docker (локально)
 
 Нужны поднятая БД и примененные миграции (можно `docker compose up -d db` + goose), затем:
 
 ```bash
 cd cashcraft
-go run ./ledger/cmd/ledger
+
+# терминал 1 — Ledger gRPC-сервер (:50051)
+export DATABASE_URL="postgres://postgres:postgres@localhost:5432/cashapp?sslmode=disable"
+export REDIS_ADDR="localhost:6379"
+go run ./ledger/cmd/server
+
+# терминал 2 — Gateway (HTTP :8080), gRPC-клиент Ledger
+export LEDGER_ADDR="localhost:50051"
 go run ./gateway
-```
-
-Сервер поднимется на `:8080`. В отдельном терминале проверить:
-
-```bash
-curl -i http://localhost:8080/ping
 ```
 
 При старте оба сервиса логируют подключение:
 
 ```
 Ledger: подключение к PostgreSQL установлено (postgres://postgres:****@localhost:5432/cashapp?sslmode=disable)
-Ledger: подключение к Redis установлено (addr=localhost:6379, db=0)
-Gateway запущен на :8080
+Ledger: gRPC-сервер слушает 0.0.0.0:50051
+Gateway запущен на :8080, Ledger по gRPC: localhost:50051
 ```
 
 - Если PostgreSQL недоступен - процесс завершается с понятным сообщением.
 - Если Redis недоступен - сервис продолжает работу без кеша.
+
+> CLI `go run ./ledger/cmd/ledger` (наполнение бюджетов из `budgets.json` и печать состояния) доступен для локальной отладки.
 
 ## Доступные эндпоинты
 
@@ -326,7 +321,8 @@ ok      gateway/internal/api
 
 ## Покрытие тестами
 
-- `ledger/internal/domain/entity_test.go` - 47.1%
+- `ledger/internal/domain/entity_test.go` - 82.4%
+- `ledger/internal/grpcserver/server_test.go` - 80.4%%
 - `ledger/internal/service/service_test.go` - 82.1%
 - `ledger/internal/repository/pg/pg_test.go` - 81.9%
-- `gateway/internal/api/handlers_test.go` - 83.5%
+- `gateway/internal/api/handlers_test.go` - 81.7%

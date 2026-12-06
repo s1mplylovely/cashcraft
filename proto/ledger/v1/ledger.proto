@@ -1,0 +1,84 @@
+syntax = "proto3";
+
+package ledger.v1;
+
+import "google/protobuf/empty.proto";
+
+option go_package = "ledger/proto/ledger/v1;ledgerv1";
+
+// сообщения, соответствующие доменным моделям
+
+message Transaction {
+  int64 id = 1;
+  double amount = 2;
+  string category = 3;
+  string description = 4;
+  string date = 5; // YYYY-MM-DD
+}
+
+message Budget {
+  string category = 1;
+  double limit = 2;
+  string period = 3;
+}
+
+message CreateTransactionRequest {
+  double amount = 1;
+  string category = 2;
+  string description = 3;
+  string date = 4;
+}
+
+message CreateBudgetRequest {
+  string category = 1;
+  double limit = 2;
+  string period = 3;
+}
+
+message ListTransactionsResponse {
+  repeated Transaction transactions = 1;
+}
+
+message ListBudgetsResponse {
+  repeated Budget budgets = 1;
+}
+
+// отчет
+
+message ReportSummaryRequest {
+  string from = 1; // YYYY-MM-DD
+  string to = 2; // YYYY-MM-DD
+}
+
+message ReportSummaryResponse {
+  map<string, double> totals = 1; // {категория: сумма}
+}
+
+// пакетный импорт
+
+message BulkImportRequest {
+  repeated CreateTransactionRequest transactions = 1;
+  int32 workers = 2; // 0 — значение по умолчанию на стороне сервиса
+}
+
+message ImportError {
+  int32 index = 1;
+  string error = 2;
+}
+
+message BulkImportResponse {
+  int32 accepted = 1;
+  int32 rejected = 2;
+  repeated ImportError errors = 3;
+}
+
+// сервис
+
+service LedgerService {
+  rpc AddTransaction(CreateTransactionRequest) returns (Transaction);
+  rpc ListTransactions(google.protobuf.Empty) returns (ListTransactionsResponse);
+  rpc SetBudget(CreateBudgetRequest) returns (Budget);
+  rpc ListBudgets(google.protobuf.Empty) returns (ListBudgetsResponse);
+  rpc GetReportSummary(ReportSummaryRequest) returns (ReportSummaryResponse);
+  rpc BulkImport(BulkImportRequest) returns (BulkImportResponse);
+}

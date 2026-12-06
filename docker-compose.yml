@@ -3,15 +3,15 @@ services:
     image: postgres:17
     container_name: cashcraft-db
     environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: cashapp
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-cashapp}
     ports:
-      - "5432:5432"
+      - "${DB_PORT:-5432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d cashapp"]
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-postgres} -d $${POSTGRES_DB:-cashapp}"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -20,28 +20,39 @@ services:
     image: redis:7-alpine
     container_name: cashcraft-redis
     ports:
-      - "6379:6379"
+      - "${REDIS_PORT:-6379}:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 3s
       retries: 10
 
-  gateway:
+  ledger:
     build:
-      context: .
-      dockerfile: gateway/Dockerfile
-    container_name: cashcraft-gateway
-    ports:
-      - "8080:8080"
+      context: ./ledger
+    container_name: cashcraft-ledger
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgres://postgres:postgres@db:5432/cashapp?sslmode=disable}
       REDIS_ADDR: ${REDIS_ADDR:-redis:6379}
+      GRPC_PORT: ${GRPC_PORT:-50051}
     depends_on:
       db:
         condition: service_healthy
       redis:
         condition: service_healthy
+
+  gateway:
+    build:
+      context: ./gateway
+    container_name: cashcraft-gateway
+    ports:
+      - "${GATEWAY_PORT:-8080}:8080"
+    environment:
+      LEDGER_ADDR: ${LEDGER_ADDR:-ledger:50051}
+      GATEWAY_TIMEOUT: ${GATEWAY_TIMEOUT:-2s}
+    depends_on:
+      ledger:
+        condition: service_started
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://localhost:8080/ping"]
       interval: 60s
