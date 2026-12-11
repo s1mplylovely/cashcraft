@@ -13,32 +13,31 @@ type BudgetRepository struct {
 	db *sql.DB
 }
 
-// гарантируем на этапе компиляции, что контракт реализован
 var _ domain.BudgetRepository = (*BudgetRepository)(nil)
 
 func NewBudgetRepository(db *sql.DB) *BudgetRepository {
 	return &BudgetRepository{db: db}
 }
 
-// добавляет или обновляет бюджет категории
-func (r *BudgetRepository) Upsert(ctx context.Context, b domain.Budget) error {
+// добавляет или обновляет бюджет категории пользователя
+func (r *BudgetRepository) Upsert(ctx context.Context, userID string, b domain.Budget) error {
 	const q = `
-INSERT INTO budgets (category, limit_amount, period)
-VALUES ($1, $2, $3)
-ON CONFLICT (category)
+INSERT INTO budgets (user_id, category, limit_amount, period)
+VALUES ($1, $2, $3, $4)
+ON CONFLICT (user_id, category)
 DO UPDATE SET limit_amount = EXCLUDED.limit_amount,
              period        = EXCLUDED.period`
-	if _, err := r.db.ExecContext(ctx, q, b.Category, b.Limit, b.Period); err != nil {
+	if _, err := r.db.ExecContext(ctx, q, userID, b.Category, b.Limit, b.Period); err != nil {
 		return fmt.Errorf("pg: upsert бюджета: %w", err)
 	}
 	return nil
 }
 
-// возвращает бюджет категории (found=false, если его нет)
-func (r *BudgetRepository) GetByCategory(ctx context.Context, category string) (domain.Budget, bool, error) {
-	const q = `SELECT category, limit_amount::float8, period FROM budgets WHERE category = $1`
+// возвращает бюджет категории пользователя (found=false, если его нет)
+func (r *BudgetRepository) GetByCategory(ctx context.Context, userID, category string) (domain.Budget, bool, error) {
+	const q = `SELECT category, limit_amount::float8, period FROM budgets WHERE user_id = $1 AND category = $2`
 	var b domain.Budget
-	err := r.db.QueryRowContext(ctx, q, category).Scan(&b.Category, &b.Limit, &b.Period)
+	err := r.db.QueryRowContext(ctx, q, userID, category).Scan(&b.Category, &b.Limit, &b.Period)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return domain.Budget{}, false, nil
@@ -49,10 +48,10 @@ func (r *BudgetRepository) GetByCategory(ctx context.Context, category string) (
 	}
 }
 
-// возвращает все бюджеты, отсортированные по категории
-func (r *BudgetRepository) List(ctx context.Context) ([]domain.Budget, error) {
-	const q = `SELECT category, limit_amount::float8, period FROM budgets ORDER BY category`
-	rows, err := r.db.QueryContext(ctx, q)
+// возвращает все бюджеты пользователя, отсортированные по категории
+func (r *BudgetRepository) List(ctx context.Context, userID string) ([]domain.Budget, error) {
+	const q = `SELECT category, limit_amount::float8, period FROM budgets WHERE user_id = $1 ORDER BY category`
+	rows, err := r.db.QueryContext(ctx, q, userID)
 	if err != nil {
 		return nil, fmt.Errorf("pg: список бюджетов: %w", err)
 	}

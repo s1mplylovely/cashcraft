@@ -47,9 +47,9 @@ func LoggingMiddleware(next http.Handler) http.Handler {
 // буферизует ответ обработчика
 type captureWriter struct {
 	header http.Header
-	body bytes.Buffer
+	body   bytes.Buffer
 	status int
-	wrote bool
+	wrote  bool
 }
 
 func newCaptureWriter() *captureWriter {

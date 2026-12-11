@@ -50,8 +50,17 @@ message ReportSummaryRequest {
   string to = 2; // YYYY-MM-DD
 }
 
+// траты по категории и выполнение бюджета
+message CategoryReport {
+  string category = 1;
+  double spent = 2; // сумма расходов за период
+  double limit = 3; // лимит бюджета (0 — бюджета нет)
+  double percent = 4; // процент выполнения бюджета (0 — лимита нет)
+}
+
 message ReportSummaryResponse {
-  map<string, double> totals = 1; // {категория: сумма}
+  repeated CategoryReport categories = 1;
+  double total = 2; // общий итог расходов за период
 }
 
 // пакетный импорт

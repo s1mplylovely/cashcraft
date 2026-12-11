@@ -12,8 +12,8 @@ func TestTransaction_Validate(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
-		name string
-		tx Transaction
+		name    string
+		tx      Transaction
 		wantErr error // nil -> успех; иначе ожидается errors.Is(err, wantErr)
 	}{
 		{name: "валидная транзакция", tx: Transaction{Amount: 1500.50, Category: "еда", Date: "2026-09-19"}},

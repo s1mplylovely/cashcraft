@@ -21,12 +21,12 @@ type Budget struct {
 }
 
 var (
-	ErrZeroAmount = errors.New("сумма транзакции не может быть 0")
-	ErrNegativeAmount = errors.New("сумма транзакции не может быть отрицательной")
-	ErrEmptyCategory = errors.New("категория не может быть пустой")
-	ErrInvalidDate = errors.New("некорректный формат даты, ожидается YYYY-MM-DD")
+	ErrZeroAmount       = errors.New("сумма транзакции не может быть 0")
+	ErrNegativeAmount   = errors.New("сумма транзакции не может быть отрицательной")
+	ErrEmptyCategory    = errors.New("категория не может быть пустой")
+	ErrInvalidDate      = errors.New("некорректный формат даты, ожидается YYYY-MM-DD")
 	ErrNotPositiveLimit = errors.New("лимит бюджета должен быть положительным числом")
-	ErrBudgetExceeded = errors.New("budget exceeded")
+	ErrBudgetExceeded   = errors.New("budget exceeded")
 )
 
 // проверяет корректность расхода

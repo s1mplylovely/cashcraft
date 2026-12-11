@@ -1,0 +1,15 @@
+.git
+.github
+.gitignore
+**/.venv/
+.venv/
+cover.html
+cover.out
+docker-compose*.yml
+Dockerfile*
+.dockerignore
+.env
+.env.*
+*.md
+.vscode/
+*.mp4

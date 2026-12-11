@@ -1,0 +1,360 @@
+openapi: 3.0.3
+info:
+  title: CashCraft Gateway API
+  description: >
+    Аутентификация (Auth) и операции с транзакциями, бюджетами и отчетами (Ledger)
+  version: 1.0.0
+servers:
+  - url: http://localhost:8080
+    description: Локальный запуск
+tags:
+  - name: health
+  - name: auth
+  - name: transactions
+  - name: budgets
+  - name: reports
+
+paths:
+  /ping:
+    get:
+      tags: [health]
+      summary: Проверка
+      security: []
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: pong }
+
+  /auth/register:
+    post:
+      tags: [auth]
+      summary: Регистрация пользователя
+      description: Создаёт пользователя и возвращает JWT и id созданного пользователя.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AuthRequest" }
+      responses:
+        "201":
+          description: Пользователь создан
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RegisterResponse" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "409":
+          description: Email уже занят
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /auth/login:
+    post:
+      tags: [auth]
+      summary: Вход (получение JWT)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AuthRequest" }
+      responses:
+        "200":
+          description: Успешный вход
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TokenResponse" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/transactions:
+    get:
+      tags: [transactions]
+      summary: Список транзакций пользователя
+      parameters:
+        - $ref: "#/components/parameters/UserIdHeader"
+      responses:
+        "200":
+          description: Массив транзакций
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/TransactionResponse" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [transactions]
+      summary: Создать транзакцию
+      parameters:
+        - $ref: "#/components/parameters/UserIdHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateTransactionRequest" }
+      responses:
+        "201":
+          description: Транзакция создана
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TransactionResponse" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409":
+          description: Бюджет по категории превышен
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /api/transactions/bulk:
+    post:
+      tags: [transactions]
+      summary: Пакетное создание транзакций
+      description: Принимает массив транзакций и импортирует их через worker-pool.
+      parameters:
+        - $ref: "#/components/parameters/UserIdHeader"
+        - name: workers
+          in: query
+          description: Число воркеров (по умолчанию выбирается сервером)
+          required: false
+          schema: { type: integer, minimum: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              items: { $ref: "#/components/schemas/CreateTransactionRequest" }
+      responses:
+        "200":
+          description: Сводка импорта
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BulkSummaryResponse" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/transactions/export.csv:
+    get:
+      tags: [transactions]
+      summary: Экспорт транзакций в CSV
+      description: "Колонки: id,amount,category,description,date"
+      parameters:
+        - $ref: "#/components/parameters/UserIdHeader"
+      responses:
+        "200":
+          description: CSV-файл
+          content:
+            text/csv:
+              schema: { type: string, format: binary }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/transactions/import.csv:
+    post:
+      tags: [transactions]
+      summary: Импорт транзакций из CSV
+      description: "Тело — CSV с заголовком amount,category,description,date"
+      parameters:
+        - $ref: "#/components/parameters/UserIdHeader"
+      requestBody:
+        required: true
+        content:
+          text/csv:
+            schema: { type: string }
+      responses:
+        "200":
+          description: Сводка импорта
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BulkSummaryResponse" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/budgets:
+    get:
+      tags: [budgets]
+      summary: Список бюджетов пользователя
+      parameters:
+        - $ref: "#/components/parameters/UserIdHeader"
+      responses:
+        "200":
+          description: Массив бюджетов
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/BudgetResponse" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [budgets]
+      summary: Создать/обновить бюджет по категории
+      description: Повторный вызов для той же категории обновляет лимит и период (UPSERT).
+      parameters:
+        - $ref: "#/components/parameters/UserIdHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateBudgetRequest" }
+      responses:
+        "201":
+          description: Бюджет сохранён
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BudgetResponse" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/reports/summary:
+    get:
+      tags: [reports]
+      summary: Агрегированный отчёт за период
+      description: По умолчанию период — текущий месяц.
+      parameters:
+        - $ref: "#/components/parameters/UserIdHeader"
+        - name: from
+          in: query
+          description: Начало периода (YYYY-MM-DD)
+          required: false
+          schema: { type: string, format: date }
+        - name: to
+          in: query
+          description: Конец периода (YYYY-MM-DD)
+          required: false
+          schema: { type: string, format: date }
+      responses:
+        "200":
+          description: Отчёт
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReportResponse" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  parameters:
+    UserIdHeader:
+      name: X-User-Id
+      in: header
+      required: false
+      description: id пользователя; должен совпадать с id из JWT.
+      schema: { type: integer }
+
+  responses:
+    BadRequest:
+      description: Некорректный запрос
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unauthorized:
+      description: Отсутствует или недействителен токен
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+
+  schemas:
+    Error:
+      type: object
+      properties:
+        error: { type: string }
+
+    AuthRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string, format: email, example: user@example.com }
+        password: { type: string, format: password, example: "secret123" }
+
+    RegisterResponse:
+      type: object
+      properties:
+        token: { type: string, description: JWT (HS256) }
+        id: { type: integer, description: id созданного пользователя }
+
+    TokenResponse:
+      type: object
+      properties:
+        token: { type: string, description: JWT (HS256) }
+
+    CreateTransactionRequest:
+      type: object
+      required: [amount, category, date]
+      properties:
+        amount: { type: number, format: double, example: 1250.5 }
+        category: { type: string, example: "еда" }
+        description: { type: string, example: "обед" }
+        date: { type: string, format: date, example: "2026-12-11" }
+
+    TransactionResponse:
+      type: object
+      description: Ключи в PascalCase (структура без json-тегов).
+      properties:
+        ID: { type: integer }
+        Amount: { type: number, format: double }
+        Category: { type: string }
+        Description: { type: string }
+        Date: { type: string, format: date }
+
+    CreateBudgetRequest:
+      type: object
+      required: [category, limit, period]
+      properties:
+        category: { type: string, example: "еда" }
+        limit: { type: number, format: double, example: 20000 }
+        period:
+          type: string
+          enum: [месяц, год]
+          example: "месяц"
+
+    BudgetResponse:
+      type: object
+      description: Ключи в PascalCase (структура без json-тегов).
+      properties:
+        Category: { type: string }
+        Limit: { type: number, format: double }
+        Period: { type: string }
+
+    CategoryReport:
+      type: object
+      properties:
+        category: { type: string }
+        spent: { type: number, format: double }
+        limit: { type: number, format: double }
+        percent: { type: number, format: double }
+
+    ReportResponse:
+      type: object
+      properties:
+        total: { type: number, format: double }
+        categories:
+          type: array
+          items: { $ref: "#/components/schemas/CategoryReport" }
+
+    BulkImportError:
+      type: object
+      properties:
+        index: { type: integer }
+        error: { type: string }
+
+    BulkSummaryResponse:
+      type: object
+      properties:
+        accepted: { type: integer }
+        rejected: { type: integer }
+        errors:
+          type: array
+          items: { $ref: "#/components/schemas/BulkImportError" }
+
+security:
+  - bearerAuth: []

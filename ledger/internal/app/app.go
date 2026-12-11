@@ -78,9 +78,9 @@ func dsnFromEnv() string {
 
 	u := url.URL{
 		Scheme: "postgres",
-		User: url.UserPassword(user, pass),
-		Host: net.JoinHostPort(host, port),
-		Path: "/" + name,
+		User:   url.UserPassword(user, pass),
+		Host:   net.JoinHostPort(host, port),
+		Path:   "/" + name,
 	}
 	q := u.Query()
 	q.Set("sslmode", "disable")

@@ -45,28 +45,28 @@ func toStatus(err error) error {
 
 func txToProto(tx domain.Transaction) *ledgerv1.Transaction {
 	return &ledgerv1.Transaction{
-		Id: int64(tx.ID),
-		Amount: tx.Amount,
-		Category: tx.Category,
+		Id:          int64(tx.ID),
+		Amount:      tx.Amount,
+		Category:    tx.Category,
 		Description: tx.Description,
-		Date: tx.Date,
+		Date:        tx.Date,
 	}
 }
 
 func budgetToProto(b domain.Budget) *ledgerv1.Budget {
 	return &ledgerv1.Budget{
 		Category: b.Category,
-		Limit: b.Limit,
-		Period: b.Period,
+		Limit:    b.Limit,
+		Period:   b.Period,
 	}
 }
 
 func (s *Server) AddTransaction(ctx context.Context, req *ledgerv1.CreateTransactionRequest) (*ledgerv1.Transaction, error) {
 	tx := domain.Transaction{
-		Amount: req.GetAmount(),
-		Category: req.GetCategory(),
+		Amount:      req.GetAmount(),
+		Category:    req.GetCategory(),
 		Description: req.GetDescription(),
-		Date: req.GetDate(),
+		Date:        req.GetDate(),
 	}
 	if err := s.svc.AddTransaction(ctx, &tx); err != nil {
 		return nil, toStatus(err)
@@ -89,8 +89,8 @@ func (s *Server) ListTransactions(ctx context.Context, _ *emptypb.Empty) (*ledge
 func (s *Server) SetBudget(ctx context.Context, req *ledgerv1.CreateBudgetRequest) (*ledgerv1.Budget, error) {
 	b := domain.Budget{
 		Category: req.GetCategory(),
-		Limit: req.GetLimit(),
-		Period: req.GetPeriod(),
+		Limit:    req.GetLimit(),
+		Period:   req.GetPeriod(),
 	}
 	if err := s.svc.SetBudget(ctx, b); err != nil {
 		return nil, toStatus(err)
@@ -111,21 +111,30 @@ func (s *Server) ListBudgets(ctx context.Context, _ *emptypb.Empty) (*ledgerv1.L
 }
 
 func (s *Server) GetReportSummary(ctx context.Context, req *ledgerv1.ReportSummaryRequest) (*ledgerv1.ReportSummaryResponse, error) {
-	totals, err := s.svc.GetReportSummary(ctx, req.GetFrom(), req.GetTo())
+	report, err := s.svc.GetReportSummary(ctx, req.GetFrom(), req.GetTo())
 	if err != nil {
 		return nil, toStatus(err)
 	}
-	return &ledgerv1.ReportSummaryResponse{Totals: totals}, nil
+	resp := &ledgerv1.ReportSummaryResponse{
+		Total:      report.Total,
+		Categories: make([]*ledgerv1.CategoryReport, 0, len(report.Categories)),
+	}
+	for _, c := range report.Categories {
+		resp.Categories = append(resp.Categories, &ledgerv1.CategoryReport{
+			Category: c.Category, Spent: c.Spent, Limit: c.Limit, Percent: c.Percent,
+		})
+	}
+	return resp, nil
 }
 
 func (s *Server) BulkImport(ctx context.Context, req *ledgerv1.BulkImportRequest) (*ledgerv1.BulkImportResponse, error) {
 	txs := make([]domain.Transaction, len(req.GetTransactions()))
 	for i, r := range req.GetTransactions() {
 		txs[i] = domain.Transaction{
-			Amount: r.GetAmount(),
-			Category: r.GetCategory(),
+			Amount:      r.GetAmount(),
+			Category:    r.GetCategory(),
 			Description: r.GetDescription(),
-			Date: r.GetDate(),
+			Date:        r.GetDate(),
 		}
 	}
 
@@ -138,7 +147,7 @@ func (s *Server) BulkImport(ctx context.Context, req *ledgerv1.BulkImportRequest
 	resp := &ledgerv1.BulkImportResponse{
 		Accepted: int32(summary.Accepted),
 		Rejected: int32(summary.Rejected),
-		Errors: make([]*ledgerv1.ImportError, 0, len(summary.Errors)),
+		Errors:   make([]*ledgerv1.ImportError, 0, len(summary.Errors)),
 	}
 	for _, e := range summary.Errors {
 		resp.Errors = append(resp.Errors, &ledgerv1.ImportError{Index: int32(e.Index), Error: e.Error})

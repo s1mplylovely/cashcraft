@@ -17,7 +17,7 @@ import (
 
 // подменная реализация service.Service для проверки маппинга ошибок
 type fakeSvc struct {
-	addErr error
+	addErr    error
 	reportErr error
 }
 
@@ -35,11 +35,14 @@ func (f *fakeSvc) AddTransaction(_ context.Context, tx *domain.Transaction) erro
 func (f *fakeSvc) ListTransactions(context.Context) ([]domain.Transaction, error) {
 	return []domain.Transaction{{ID: 1, Amount: 100, Category: "еда", Date: "2026-09-19"}}, nil
 }
-func (f *fakeSvc) GetReportSummary(context.Context, string, string) (map[string]float64, error) {
+func (f *fakeSvc) GetReportSummary(context.Context, string, string) (service.Report, error) {
 	if f.reportErr != nil {
-		return nil, f.reportErr
+		return service.Report{}, f.reportErr
 	}
-	return map[string]float64{"еда": 100}, nil
+	return service.Report{
+		Total:      100,
+		Categories: []service.CategoryReport{{Category: "еда", Spent: 100, Limit: 5000, Percent: 2}},
+	}, nil
 }
 func (f *fakeSvc) BulkImport(context.Context, []domain.Transaction, int) (service.ImportSummary, error) {
 	return service.ImportSummary{Accepted: 1, Rejected: 1, Errors: []service.ImportError{{Index: 1, Error: "boom"}}}, nil
@@ -58,7 +61,7 @@ func TestServer_AddTransaction_OK(t *testing.T) {
 func TestServer_ErrorMapping(t *testing.T) {
 	cases := []struct {
 		name string
-		err error
+		err  error
 		code codes.Code
 	}{
 		{"budget exceeded", domain.ErrBudgetExceeded, codes.FailedPrecondition},
@@ -83,7 +86,8 @@ func TestServer_ReportAndList(t *testing.T) {
 
 	rep, err := srv.GetReportSummary(ctx, &ledgerv1.ReportSummaryRequest{From: "2026-09-01", To: "2026-09-30"})
 	assert.NoError(t, err)
-	assert.Equal(t, 100.0, rep.GetTotals()["еда"])
+	assert.Equal(t, 100.0, rep.GetTotal())
+	assert.Len(t, rep.GetCategories(), 1)
 
 	list, err := srv.ListTransactions(ctx, &emptypb.Empty{})
 	assert.NoError(t, err)

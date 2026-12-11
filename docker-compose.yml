@@ -27,6 +27,19 @@ services:
       timeout: 3s
       retries: 10
 
+  auth:
+    build:
+      context: ./auth
+    container_name: cashcraft-auth
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgres://postgres:postgres@db:5432/cashapp?sslmode=disable}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET обязателен}
+      JWT_TTL: ${JWT_TTL:-24h}
+      GRPC_PORT: ${AUTH_GRPC_PORT:-50052}
+    depends_on:
+      db:
+        condition: service_healthy
+
   ledger:
     build:
       context: ./ledger
@@ -49,13 +62,19 @@ services:
       - "${GATEWAY_PORT:-8080}:8080"
     environment:
       LEDGER_ADDR: ${LEDGER_ADDR:-ledger:50051}
+      AUTH_ADDR: ${AUTH_ADDR:-auth:50052}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET обязателен}
       GATEWAY_TIMEOUT: ${GATEWAY_TIMEOUT:-2s}
     depends_on:
+      db:
+        condition: service_healthy
       ledger:
+        condition: service_started
+      auth:
         condition: service_started
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://localhost:8080/ping"]
-      interval: 60s
+      interval: 30s
       timeout: 3s
       retries: 5
 

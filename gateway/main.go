@@ -9,24 +9,36 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 
 	"gateway/internal/api"
+	authv1 "gateway/proto/auth/v1"
 	ledgerv1 "gateway/proto/ledger/v1"
 )
 
 func main() {
-	// Адрес Ledger: ledger:50051 в compose, localhost:50051 локально
-	addr := getenv("LEDGER_ADDR", "localhost:50051")
-
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		log.Fatalf("Gateway: не удалось создать gRPC-клиент (%s): %v", addr, err)
+	ledgerAddr := getenv("LEDGER_ADDR", "localhost:50051")
+	authAddr := getenv("AUTH_ADDR", "localhost:50052")
+	jwtSecret := os.Getenv("JWT_SECRET")
+	if jwtSecret == "" {
+		log.Fatalf("Gateway: JWT_SECRET не задан")
 	}
-	defer conn.Close()
 
-	client := ledgerv1.NewLedgerServiceClient(conn)
+	ledgerConn, err := grpc.NewClient(ledgerAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		log.Fatalf("Gateway: gRPC-клиент Ledger (%s): %v", ledgerAddr, err)
+	}
+	defer ledgerConn.Close()
+
+	authConn, err := grpc.NewClient(authAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		log.Fatalf("Gateway: gRPC-клиент Auth (%s): %v", authAddr, err)
+	}
+	defer authConn.Close()
+
+	ledgerClient := ledgerv1.NewLedgerServiceClient(ledgerConn)
+	authClient := authv1.NewAuthServiceClient(authConn)
 
 	port := ":8080"
-	log.Printf("Gateway запущен на %s, Ledger по gRPC: %s", port, addr)
-	if err := http.ListenAndServe(port, api.NewRouter(client)); err != nil {
+	log.Printf("Gateway запущен на %s (Ledger: %s, Auth: %s)", port, ledgerAddr, authAddr)
+	if err := http.ListenAndServe(port, api.NewRouter(ledgerClient, authClient, jwtSecret)); err != nil {
 		log.Fatalf("Не удалось запустить сервер: %v", err)
 	}
 }
