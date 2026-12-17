@@ -47,7 +47,16 @@ services:
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgres://postgres:postgres@db:5432/cashapp?sslmode=disable}
       REDIS_ADDR: ${REDIS_ADDR:-redis:6379}
+      REDIS_DIAL_TIMEOUT: ${REDIS_DIAL_TIMEOUT:-200ms}
+      REDIS_READ_TIMEOUT: ${REDIS_READ_TIMEOUT:-100ms}
+      REDIS_WRITE_TIMEOUT: ${REDIS_WRITE_TIMEOUT:-100ms}
+      REDIS_POOL_TIMEOUT: ${REDIS_POOL_TIMEOUT:-100ms}
+      REDIS_MAX_RETRIES: ${REDIS_MAX_RETRIES:-1}
+      CACHE_OP_TIMEOUT: ${CACHE_OP_TIMEOUT:-150ms}
       GRPC_PORT: ${GRPC_PORT:-50051}
+      METRICS_PORT: ${METRICS_PORT:-9090}
+    expose:
+      - "${METRICS_PORT:-9090}"
     depends_on:
       db:
         condition: service_healthy

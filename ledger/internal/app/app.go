@@ -18,12 +18,28 @@ import (
 	"ledger/internal/service"
 )
 
+// опция сборки
+type Option func(*options)
+
+type options struct {
+	cacheMetrics service.CacheMetrics
+}
+
+// подключает счетчики кеша (их отдает наружу cmd/server на /metrics)
+func WithCacheMetrics(m service.CacheMetrics) Option {
+	return func(o *options) { o.cacheMetrics = m }
+}
+
 // New читает конфигурацию из окружения, открывает подключение к БД, собирает
 // репозитории и сервис и возвращает:
 // - готовый service.Service
 // - closeFn для освобождения ресурсов (закрывает БД и, если есть, Redis)
 // - ошибку (например, если не удалось подключиться к БД)
-func New(ctx context.Context) (service.Service, func() error, error) {
+func New(ctx context.Context, opts ...Option) (service.Service, func() error, error) {
+	var o options
+	for _, opt := range opts {
+		opt(&o)
+	}
 	dsn := dsnFromEnv()
 
 	db, err := sql.Open("pgx", dsn)
@@ -40,21 +56,51 @@ func New(ctx context.Context) (service.Service, func() error, error) {
 	}
 	log.Printf("Ledger: подключение к PostgreSQL установлено (%s)", safeDSN(dsn))
 
-	// Redis опционально
+	// Redis опционален, кеш выключается только явно (REDIS_ADDR=off)
 	var (
 		cacheAdapter service.Cache
 		redisCache   *cache.RedisCache
 	)
-	if rc, err := cache.Connect(ctx); err != nil {
-		log.Printf("Ledger: Redis недоступен, кеширование отключено: %v", err)
+	if os.Getenv("REDIS_ADDR") == "off" {
+		log.Printf("Ledger: кеширование отключено (REDIS_ADDR=off)")
 	} else {
-		redisCache = rc
-		cacheAdapter = rc
+		cfg, err := cache.ConfigFromEnv()
+		if err != nil {
+			_ = db.Close()
+			return nil, nil, fmt.Errorf("конфигурация Redis: %w", err)
+		}
+		redisCache = cache.New(cfg)
+		cacheAdapter = redisCache
+		pingCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		err = redisCache.Ping(pingCtx)
+		cancel()
+		if err != nil {
+			log.Printf("Ledger: Redis недоступен (addr=%s): %v — работаем без кеша до восстановления", cfg.Addr, err)
+		} else {
+			log.Printf("Ledger: подключение к Redis установлено (addr=%s, db=%d, dial=%s, read=%s, write=%s, retries=%d)",
+				cfg.Addr, cfg.DB, cfg.DialTimeout, cfg.ReadTimeout, cfg.WriteTimeout, cfg.MaxRetries)
+		}
 	}
 
-	budgetRepo := pg.NewBudgetRepository(db)
-	expenseRepo := pg.NewExpenseRepository(db)
-	svc := service.New(budgetRepo, expenseRepo, cacheAdapter)
+	cacheOpTimeout := service.DefaultCacheOpTimeout
+	if v := os.Getenv("CACHE_OP_TIMEOUT"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d <= 0 {
+			_ = db.Close()
+			return nil, nil, fmt.Errorf("CACHE_OP_TIMEOUT=%q: ожидается положительная длительность", v)
+		}
+		cacheOpTimeout = d
+	}
+
+	svc := service.New(service.Deps{
+		Budgets:        pg.NewBudgetRepository(db),
+		Expenses:       pg.NewExpenseRepository(db),
+		Versions:       pg.NewVersionRepository(db),
+		Tx:             pg.NewTxManager(db),
+		Cache:          cacheAdapter,
+		Metrics:        o.cacheMetrics,
+		CacheOpTimeout: cacheOpTimeout,
+	})
 
 	closeFn := func() error {
 		if redisCache != nil {

@@ -2,122 +2,38 @@ package service
 
 import (
 	"context"
-	"sync"
 	"testing"
 
 	"ledger/internal/assert"
 	"ledger/internal/domain"
+	"ledger/internal/testfakes"
 	"ledger/internal/userctx"
 )
 
-// in-memory фейки репозиториев (тест бизнес-логики без БД)
-//
-// BulkImport вызывает репозитории из нескольких воркеров, поэтому фейки должны
-// быть потокобезопасны (реальные pg-репозитории безопасны за счет пула соединений).
-
-type fakeBudgetRepo struct {
-	mu    sync.Mutex
-	items map[string]map[string]domain.Budget // userID -> category -> budget
+// набор фейков и сервис поверх них
+type fixture struct {
+	budgets  *testfakes.BudgetRepo
+	expenses *testfakes.ExpenseRepo
+	versions *testfakes.VersionRepo
+	svc      Service
 }
 
-func newFakeBudgetRepo() *fakeBudgetRepo {
-	return &fakeBudgetRepo{items: map[string]map[string]domain.Budget{}}
-}
-
-func (r *fakeBudgetRepo) Upsert(_ context.Context, userID string, b domain.Budget) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.items[userID] == nil {
-		r.items[userID] = map[string]domain.Budget{}
+func newFixture(cache Cache, m CacheMetrics) *fixture {
+	f := &fixture{
+		budgets:  testfakes.NewBudgetRepo(),
+		expenses: testfakes.NewExpenseRepo(),
+		versions: testfakes.NewVersionRepo(),
 	}
-	r.items[userID][b.Category] = b
-	return nil
-}
-func (r *fakeBudgetRepo) GetByCategory(_ context.Context, userID, category string) (domain.Budget, bool, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	b, ok := r.items[userID][category]
-	return b, ok, nil
-}
-func (r *fakeBudgetRepo) List(_ context.Context, userID string) ([]domain.Budget, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	out := make([]domain.Budget, 0, len(r.items[userID]))
-	for _, b := range r.items[userID] {
-		out = append(out, b)
-	}
-	return out, nil
+	f.svc = New(Deps{
+		Budgets: f.budgets, Expenses: f.expenses, Versions: f.versions, Tx: &testfakes.TxManager{},
+		Cache: cache, Metrics: m,
+	})
+	return f
 }
 
-type expRecord struct {
-	userID string
-	tx     domain.Transaction
-}
+func newTestService() Service { return newFixture(nil, nil).svc }
 
-type fakeExpenseRepo struct {
-	mu     sync.Mutex
-	items  []expRecord
-	nextID int
-}
-
-func newFakeExpenseRepo() *fakeExpenseRepo { return &fakeExpenseRepo{nextID: 1} }
-
-func (r *fakeExpenseRepo) Add(_ context.Context, userID string, tx *domain.Transaction) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	tx.ID = r.nextID
-	r.nextID++
-	r.items = append(r.items, expRecord{userID: userID, tx: *tx})
-	return nil
-}
-func (r *fakeExpenseRepo) List(_ context.Context, userID string) ([]domain.Transaction, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	out := make([]domain.Transaction, 0)
-	for _, rec := range r.items {
-		if rec.userID == userID {
-			out = append(out, rec.tx)
-		}
-	}
-	return out, nil
-}
-func (r *fakeExpenseRepo) SumByCategory(_ context.Context, userID, category string) (float64, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	var sum float64
-	for _, rec := range r.items {
-		if rec.userID == userID && rec.tx.Category == category {
-			sum += rec.tx.Amount
-		}
-	}
-	return sum, nil
-}
-func (r *fakeExpenseRepo) CategoriesBetween(_ context.Context, userID, from, to string) ([]string, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	seen := map[string]bool{}
-	var out []string
-	for _, rec := range r.items {
-		if rec.userID == userID && rec.tx.Date >= from && rec.tx.Date <= to && !seen[rec.tx.Category] {
-			seen[rec.tx.Category] = true
-			out = append(out, rec.tx.Category)
-		}
-	}
-	return out, nil
-}
-func (r *fakeExpenseRepo) SumByCategoryBetween(_ context.Context, userID, category, from, to string) (float64, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	var sum float64
-	for _, rec := range r.items {
-		if rec.userID == userID && rec.tx.Category == category && rec.tx.Date >= from && rec.tx.Date <= to {
-			sum += rec.tx.Amount
-		}
-	}
-	return sum, nil
-}
-
-// возвращает контекст с идентификатором пользователя.\
+// возвращает контекст с идентификатором пользователя
 func ctxFor(userID string) context.Context {
 	return userctx.WithUserID(context.Background(), userID)
 }
@@ -126,7 +42,7 @@ func ctxFor(userID string) context.Context {
 func TestService_BudgetRule(t *testing.T) {
 	t.Parallel()
 	ctx := ctxFor("u1")
-	svc := New(newFakeBudgetRepo(), newFakeExpenseRepo(), nil)
+	svc := newTestService()
 	if err := svc.SetBudget(ctx, domain.Budget{Category: "еда", Limit: 5000, Period: "месяц"}); err != nil {
 		t.Fatalf("SetBudget: %v", err)
 	}
@@ -149,10 +65,69 @@ func TestService_BudgetRule(t *testing.T) {
 	})
 }
 
+// лимит сравнивается с тратами только за календарный период бюджета,
+// в который попадает дата транзакции
+func TestService_BudgetRule_Period(t *testing.T) {
+	t.Parallel()
+
+	add := func(svc Service, ctx context.Context, amount float64, cat, date string) error {
+		return svc.AddTransaction(ctx, &domain.Transaction{Amount: amount, Category: cat, Date: date})
+	}
+
+	t.Run("месяц", func(t *testing.T) {
+		t.Parallel()
+		ctx, svc := ctxFor("u1"), newTestService()
+		assert.NoError(t, svc.SetBudget(ctx, domain.Budget{Category: "еда", Limit: 1000, Period: domain.PeriodMonth}))
+
+		assert.NoError(t, add(svc, ctx, 900, "еда", "2026-08-31"))
+		// сентябрь — новый месяц: августовские траты не учитываются
+		assert.NoError(t, add(svc, ctx, 1000, "еда", "2026-09-01"))
+		assert.ErrorIs(t, add(svc, ctx, 0.01, "еда", "2026-09-30"), domain.ErrBudgetExceeded)
+		// в августе еще есть 100
+		assert.NoError(t, add(svc, ctx, 100, "еда", "2026-08-15"))
+		assert.ErrorIs(t, add(svc, ctx, 1, "еда", "2026-08-01"), domain.ErrBudgetExceeded)
+		// тот же месяц другого года — отдельный период
+		assert.NoError(t, add(svc, ctx, 1000, "еда", "2025-09-10"))
+	})
+
+	t.Run("год", func(t *testing.T) {
+		t.Parallel()
+		ctx, svc := ctxFor("u1"), newTestService()
+		assert.NoError(t, svc.SetBudget(ctx, domain.Budget{Category: "отпуск", Limit: 1000, Period: domain.PeriodYear}))
+
+		// траты из разных месяцев одного года суммируются
+		assert.NoError(t, add(svc, ctx, 600, "отпуск", "2026-01-10"))
+		assert.ErrorIs(t, add(svc, ctx, 500, "отпуск", "2026-12-31"), domain.ErrBudgetExceeded)
+		assert.NoError(t, add(svc, ctx, 400, "отпуск", "2026-12-31"))
+		// следующий год — лимит снова целиком
+		assert.NoError(t, add(svc, ctx, 1000, "отпуск", "2027-01-01"))
+	})
+
+	t.Run("смена периода месяц -> год", func(t *testing.T) {
+		t.Parallel()
+		ctx, svc := ctxFor("u1"), newTestService()
+		assert.NoError(t, svc.SetBudget(ctx, domain.Budget{Category: "еда", Limit: 1000, Period: domain.PeriodMonth}))
+		assert.NoError(t, add(svc, ctx, 800, "еда", "2026-03-10"))
+		assert.NoError(t, add(svc, ctx, 800, "еда", "2026-04-10"))
+		// годовой лимит 2000: уже потрачено 1600 за год
+		assert.NoError(t, svc.SetBudget(ctx, domain.Budget{Category: "еда", Limit: 2000, Period: domain.PeriodYear}))
+		assert.ErrorIs(t, add(svc, ctx, 500, "еда", "2026-05-10"), domain.ErrBudgetExceeded)
+		assert.NoError(t, add(svc, ctx, 400, "еда", "2026-05-10"))
+	})
+
+	t.Run("без периода — ошибка валидации", func(t *testing.T) {
+		t.Parallel()
+		ctx, svc := ctxFor("u1"), newTestService()
+		err := svc.SetBudget(ctx, domain.Budget{Category: "еда", Limit: 1000})
+		assert.ErrorIs(t, err, domain.ErrInvalidPeriod)
+		assert.True(t, domain.IsValidation(err))
+	})
+}
+
 // проверяет, что данные разных пользователей не пересекаются
 func TestService_UserIsolation(t *testing.T) {
 	t.Parallel()
-	svc := New(newFakeBudgetRepo(), newFakeExpenseRepo(), nil)
+	svc := newTestService()
 	a, b := ctxFor("alice"), ctxFor("bob")
 
 	// у alice свой бюджет и расход
@@ -185,7 +160,7 @@ func TestService_UserIsolation(t *testing.T) {
 func TestService_BulkImport(t *testing.T) {
 	t.Parallel()
 	ctx := ctxFor("u1")
-	svc := New(newFakeBudgetRepo(), newFakeExpenseRepo(), nil)
+	svc := newTestService()
 	if err := svc.SetBudget(ctx, domain.Budget{Category: "еда", Limit: 3000, Period: "месяц"}); err != nil {
 		t.Fatalf("SetBudget: %v", err)
 	}
@@ -209,7 +184,7 @@ func TestService_BulkImport(t *testing.T) {
 func TestService_BulkImport_Workers(t *testing.T) {
 	t.Parallel()
 	ctx := ctxFor("u1")
-	svc := New(newFakeBudgetRepo(), newFakeExpenseRepo(), nil)
+	svc := newTestService()
 	txs := make([]domain.Transaction, 50)
 	for i := range txs {
 		txs[i] = domain.Transaction{Amount: 10, Category: "разное", Date: "2026-09-19"}
@@ -222,7 +197,7 @@ func TestService_BulkImport_Workers(t *testing.T) {
 
 func TestService_BulkImport_Cancelled(t *testing.T) {
 	t.Parallel()
-	svc := New(newFakeBudgetRepo(), newFakeExpenseRepo(), nil)
+	svc := newTestService()
 	_ = svc.AddTransaction(ctxFor("u1"), &domain.Transaction{Amount: 10, Category: "разное", Date: "2026-09-19"})
 	ctx, cancel := context.WithCancel(ctxFor("u1"))
 	cancel()
@@ -236,7 +211,7 @@ func TestService_BulkImport_Cancelled(t *testing.T) {
 
 func TestService_AddTransaction_Validation(t *testing.T) {
 	t.Parallel()
-	svc := New(newFakeBudgetRepo(), newFakeExpenseRepo(), nil)
+	svc := newTestService()
 	err := svc.AddTransaction(ctxFor("u1"), &domain.Transaction{Amount: -5, Category: "еда", Date: "2026-09-19"})
 	assert.ErrorIs(t, err, domain.ErrNegativeAmount)
 }
@@ -244,7 +219,7 @@ func TestService_AddTransaction_Validation(t *testing.T) {
 func TestService_Report(t *testing.T) {
 	t.Parallel()
 	ctx := ctxFor("u1")
-	svc := New(newFakeBudgetRepo(), newFakeExpenseRepo(), nil)
+	svc := newTestService()
 	_ = svc.SetBudget(ctx, domain.Budget{Category: "еда", Limit: 5000, Period: "месяц"})
 	_ = svc.AddTransaction(ctx, &domain.Transaction{Amount: 1500.50, Category: "еда", Date: "2026-09-19"})
 	_ = svc.AddTransaction(ctx, &domain.Transaction{Amount: 500, Category: "еда", Date: "2026-09-20"})
@@ -271,7 +246,7 @@ func TestService_Report(t *testing.T) {
 
 func TestService_Report_Cancelled(t *testing.T) {
 	t.Parallel()
-	svc := New(newFakeBudgetRepo(), newFakeExpenseRepo(), nil)
+	svc := newTestService()
 	_ = svc.AddTransaction(ctxFor("u1"), &domain.Transaction{Amount: 100, Category: "еда", Date: "2026-09-19"})
 	ctx, cancel := context.WithCancel(ctxFor("u1"))
 	cancel()

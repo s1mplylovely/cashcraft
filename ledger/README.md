@@ -19,17 +19,21 @@ ledger/
 ├── internal/
 │   ├── domain/               Домен: сущности (Transaction, Budget), их Validate(),
 │   │   ├── entity.go         и КОНТРАКТЫ репозиториев (интерфейсы)
-│   │   └── repository.go     BudgetRepository, ExpenseRepository
+│   │   └── repository.go     Budget/Expense/VersionRepository, TxManager
 │   ├── repository/pg/        Реализация контрактов поверх PostgreSQL (pgx)
-│   │   ├── budget.go         upsert / get-by-category / list
-│   │   └── expense.go        insert / list / sum-by-category / summary-by-period
+│   │   ├── tx.go             транзакции (READ COMMITTED / снимок REPEATABLE READ RO)
+│   │   ├── budget.go         upsert / get-for-update / list
+│   │   ├── expense.go        insert / list / sum-by-category / sums-by-period (GROUP BY)
+│   │   └── version.go        версия данных пользователя (ключ кеша)
 │   ├── service/              Прикладной слой: интерфейс Service + реализация
 │   │   ├── service.go        Service, ReportSummary, порт Cache
 │   │   └── ledger_service.go валидация + бизнес-правило бюджета + отчет/кеш
 │   ├── app/                  Сборка: env→sql.Open→репозитории→сервис
 │   │   └── app.go            
-│   └── cache/                Адаптер Redis (реализует порт service.Cache)
-│       └── redis.go
+│   ├── cache/                Адаптер Redis (реализует порт service.Cache)
+│   │   └── redis.go          + тесты на реальном Redis (Testcontainers)
+│   ├── metrics/              счётчики кеша, /metrics в формате Prometheus
+│   └── testfakes/            in-memory репозитории для тестов без БД
 ├── migrations/               SQL-миграции
 └── budgets.json              данные для первичного наполнения
 ```

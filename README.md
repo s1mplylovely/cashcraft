@@ -37,7 +37,7 @@ Google Таблицы (Apps Script)
         ▼
    gateway (HTTP :8080, gRPC-клиент)
         ├──gRPC(:50052)──▶  auth    (регистрация/логин, выпуск JWT)  ─▶ PostgreSQL (users)
-        └──gRPC(:50051)──▶  ledger  (транзакции, бюджеты, отчёты, CSV) ─▶ PostgreSQL + Redis
+        └──gRPC(:50051)──▶  ledger  (транзакции, бюджеты, отчеты, CSV) ─▶ PostgreSQL + Redis
 ```
 
 ## Документация API (Swagger)
@@ -90,6 +90,14 @@ Redis:
 | `REDIS_ADDR`     | `localhost:6379` | адрес Redis           |
 | `REDIS_DB`       | `0`              | номер БД Redis        |
 | `REDIS_PASSWORD` | —                | пароль (опционально)  |
+| `REDIS_DIAL_TIMEOUT`  | `200ms` | таймаут установки соединения (дефолт go-redis — 5s) |
+| `REDIS_READ_TIMEOUT`  | `100ms` | таймаут чтения ответа (дефолт go-redis — 3s) |
+| `REDIS_WRITE_TIMEOUT` | `100ms` | таймаут записи команды (дефолт go-redis — = read, 3s) |
+| `REDIS_POOL_TIMEOUT`  | `100ms` | ожидание свободного соединения в пуле (дефолт — read + 1s = 4s) |
+| `REDIS_MAX_RETRIES`   | `1`     | повторов после первой попытки (дефолт go-redis — 3; `0` — без повторов) |
+| `CACHE_OP_TIMEOUT`    | `150ms` | общий бюджет одной операции с кешем в Ledger (Get или Set, с ретраями) |
+
+`REDIS_ADDR=off` выключает кеш. Метрики Ledger: `METRICS_PORT` (по умолчанию `9090`).
 
 ## Генерация gRPC-кода (proto)
 
@@ -171,7 +179,8 @@ go run ./gateway
 
 ```
 Ledger: подключение к PostgreSQL установлено (postgres://postgres:****@localhost:5432/cashapp?sslmode=disable)
-Ledger: подключение к Redis установлено (addr=redis:6379, db=0) # опционально
+Ledger: подключение к Redis установлено (addr=redis:6379, db=0, dial=200ms, read=100ms, write=100ms, retries=1)
+Ledger: метрики на http://0.0.0.0:9090/metrics
 Ledger: gRPC-сервер слушает 0.0.0.0:50051
 Auth: подключение к PostgreSQL установлено
 Auth: gRPC-сервер слушает 0.0.0.0:50052
@@ -179,7 +188,7 @@ Gateway запущен на :8080, Ledger по gRPC: localhost:50051
 ```
 
 - Если PostgreSQL недоступен - процесс завершается с понятным сообщением.
-- Если Redis недоступен - сервис продолжает работу без кеша.
+- Если Redis недоступен (при старте или позже) - сервис продолжает работу напрямую с БД; клиент переподключается сам, и кеш снова начинает работать, когда Redis вернется.
 
 ## Доступные эндпоинты
 
@@ -201,8 +210,8 @@ Gateway запущен на :8080, Ledger по gRPC: localhost:50051
 | GET   | `/api/transactions`              | список транзакций                          |
 | POST  | `/api/transactions/bulk`         | пакетный импорт (конкурентно, пул воркеров) |
 | GET   | `/api/transactions/export.csv`   | экспорт транзакций в CSV                    |
-| POST  | `/api/transactions/import.csv`   | импорт транзакций из CSV (отчёт об ошибках) |
-| GET   | `/api/reports/summary`           | отчёт: траты/лимит/% по категориям, итог    |
+| POST  | `/api/transactions/import.csv`   | импорт транзакций из CSV (отчет об ошибках) |
+| GET   | `/api/reports/summary`           | отчет: траты/лимит/% по категориям, итог    |
 
 ## Примеры cURL для проверки работы API
 
@@ -335,24 +344,42 @@ curl -s "$BASE/api/reports/summary?from=2026-09-01&to=2026-09-30" -H "$AUTH"
 }
 ```
 
-Суммы по категориям считаются конкурентно (горутина на категорию, координация через `sync.WaitGroup`); расчет использует `ctx` запроса, поэтому таймаут/отмена прерывают SQL. Во время расчета в лог пишется легкий heartbeat (раз в ~400 мс), если он длится дольше тика. Результат кэшируется в Redis на 30 секунд.
+Отчет читается в одной транзакции `REPEATABLE READ READ ONLY`: версия данных пользователя, бюджеты и суммы по категориям (один запрос `GROUP BY`) берутся из одного снимка, поэтому отчет согласован и при параллельных записях. Расчет использует `ctx` запроса, поэтому таймаут/отмена прерывают SQL. Во время расчета в лог пишется heartbeat (раз в ~400 мс), если он длится дольше тика. Результат кэшируется в Redis.
 
 Ошибки отчета: некорректная дата — `400`; превышение таймаута/отмена — `504`.
 
-### Эффект кеша Redis
+### Кеш Redis
 
-Два одинаковых запроса отчета подряд: первый считается в БД и кладётся в Redis, второй возвращается из кеша (TTL 30 секунд).
+Кешируются отчет (`GET /api/reports/summary`) и список бюджетов (`GET /api/budgets`).
+
+- Инвалидация через версию пользователя
+
+В таблице `user_data_versions` у каждого пользователя есть счетчик `version`. Он увеличивается в той же транзакции БД, что и запись (`AddTransaction`, `SetBudget`, каждая строка `BulkImport`/импорта CSV), и входит в ключ кеша:
+
+```
+report:summary:<user>:v<version>:<from>:<to>
+budgets:<user>:v<version>
+```
+
+Чтение: короткий запрос версии → `GET` по ключу с этой версией → при промахе расчет в снимке БД и `SET` под версией этого снимка. После коммита записи все чтения идут по новому ключу — пользователь сразу видит свежие данные. Старые ключи никто не читает, они истекают по TTL (10 минут). Запись одного пользователя не трогает кеш других. Отклоненная запись (превышен бюджет) откатывается вместе с версией, кеш остается валидным.
+
+Счетчик в БД, т.к. он атомарен с самой записью (не будет "данные закоммичены, `INCR` не дошел из-за сбоя Redis") и не теряется при вытеснении/рестарте Redis (иначе версия начнется с 1 и оживит старые записи). Цена - один PK-запрос в PostgreSQL на каждый hit.
+
+- Сбои Redis
+
+Операции кеша ограничены `CACHE_OP_TIMEOUT` (150 ms) и короткими таймаутами клиента. При ошибке или зависании `GET` запрос идет в PostgreSQL, а `SET` в этом запросе не делается.
+
+- Метрики (Prometheus, `http://ledger:9090/metrics` внутри сети compose)
+
+```
+ledger_cache_lookups_total{cache="report|budgets",result="hit|miss|error"}
+ledger_cache_writes_total{cache="report|budgets",result="ok|error"}
+```
+
+`result="error"` - ошибка/таймаут Redis или нечитаемое значение. Отмена запроса клиентом ошибкой кеша не считается. Ошибки дополнительно пишутся в лог; hit/miss в лог не пишутся.
 
 ```bash
-curl -s "$BASE/api/reports/summary?from=2026-09-01&to=2026-09-30" -H "$AUTH"  # cache miss -> set
-curl -s "$BASE/api/reports/summary?from=2026-09-01&to=2026-09-30" -H "$AUTH"  # cache hit
-```
-
-В логах Ledger:
-
-```
-Ledger: отчет report:summary:2026-09-01:2026-09-30 — cache miss -> set (TTL 30s)
-Ledger: отчет report:summary:2026-09-01:2026-09-30 — cache hit
+docker compose exec ledger wget -qO- localhost:9090/metrics
 ```
 
 ## Таймауты запросов
@@ -370,7 +397,7 @@ curl -i "$BASE/api/transactions" -H "$AUTH"     # 504 {"error":"превышен
 
 ## Google Таблицы (UI)
 
-Apps Script вызывает публичное API Gateway: пользователь вносит транзакции в лист, скрипт шлет их в `/api/transactions`, а отчет из `/api/reports/summary` выгружается обратно в лист. Скрипт сам получает JWT через `/auth/login` и кеширует его. Код — [`gsheets/Code.gs`](gsheets/Code.gs), шаги подключения и две операции (создать транзакцию / загрузить отчёт) — [`gsheets/README.md`](gsheets/README.md).
+Apps Script вызывает публичное API Gateway: пользователь вносит транзакции в лист, скрипт шлет их в `/api/transactions`, а отчет из `/api/reports/summary` выгружается обратно в лист. Скрипт сам получает JWT через `/auth/login` и кеширует его. Код — [`gsheets/Code.gs`](gsheets/Code.gs), шаги подключения и две операции (создать транзакцию / загрузить отчет) — [`gsheets/README.md`](gsheets/README.md).
 
 ## Развертывание на VM (публичный адрес)
 
@@ -382,12 +409,16 @@ Apps Script вызывает публичное API Gateway: пользоват�
 |------|-------|---------------|-----------|
 | `ledger/internal/domain/entity_test.go` | `domain` | валидация сущностей (`Transaction.Validate()`, `Budget.Validate()`) | нет |
 | `ledger/internal/service/service_test.go` | `service` | бизнес-правило бюджета, отчет и изоляция по пользователям на фейковых репозиториях | нет |
-| `ledger/internal/repository/pg/pg_test.go` | `pg` | SQL репозиториев на реальном PostgreSQL | да (иначе `SKIP`) |
+| `ledger/internal/service/cache_test.go` | `service` | логика кеша на in-memory кеше: hit/miss, инвалидация после записей, изоляция, ошибки/зависание кеша, метрики | нет |
+| `ledger/internal/cache/redis_test.go` | `cache` | реальный Redis (Testcontainers): hit, miss, TTL, инвалидация, изоляция пользователей, остановленный и зависший (`CLIENT PAUSE`) Redis, поведение дефолтов go-redis | Docker (иначе `SKIP`) |
+| `ledger/internal/metrics/cache_test.go` | `metrics` | счетчики и формат `/metrics` | нет |
+| `ledger/internal/repository/pg/pg_test.go` | `pg` | SQL репозиториев, версия, снимок отчета, атомарность лимита при конкурентных записях и `BulkImport` | да (иначе `SKIP`) |
 | `gateway/internal/api/handlers_test.go` | `api` | HTTP-контракт через фейковый `ledger.Service` (`httptest`) | нет |
 | `ledger/internal/assert`, `gateway/internal/assert` | `assert` | минимальный помощник в стиле `testify/assert` | — |
 
 Юнит-тесты валидации работают без инфраструктуры.
 Тесты, которым нужна БД, автоматически пропускаются, если PostgreSQL недоступен.
+Тесты на Testcontainers пропускаются без Docker и в режиме `go test -short`. Первый прогон скачивает образ `redis:7-alpine`.
 Таблицы перед каждым тестом очищаются (`TRUNCATE`).
 
 ### Инструкция по запуску тестов
@@ -429,8 +460,10 @@ go tool cover -html=cover.out -o cover.html
 Ожидаемый вывод:
 
 ```
+ok      ledger/internal/cache
 ok      ledger/internal/domain
 ok      ledger/internal/grpcserver
+ok      ledger/internal/metrics
 ok      ledger/internal/repository/pg
 ok      ledger/internal/service
 ok      gateway/internal/api
@@ -438,8 +471,11 @@ ok      gateway/internal/api
 
 ### Покрытие тестами
 
-- `ledger/internal/domain/entity_test.go` - 82.4%
+- `ledger/internal/domain/entity_test.go` - 96.7%
 - `ledger/internal/grpcserver/server_test.go` - 75.5%
-- `ledger/internal/service/service_test.go` - 83.9%
+- `ledger/internal/service/service_test.go` - 88.0%
+- `ledger/internal/service/cache_test.go` - 31.0%
+- `ledger/internal/cache/redis_test.go` - 
+- `ledger/internal/metrics/cache_test.go` - 94.3%
 - `ledger/internal/repository/pg/pg_test.go` - 81.9%
 - `gateway/internal/api/handlers_test.go` - 68.6%

@@ -48,7 +48,9 @@ func TestBudget_Validate(t *testing.T) {
 		wantErr error
 	}{
 		{name: "валидный бюджет", b: Budget{Category: "еда", Limit: 5000, Period: "месяц"}},
-		{name: "положительный лимит без периода", b: Budget{Category: "еда", Limit: 1}},
+		{name: "годовой бюджет", b: Budget{Category: "еда", Limit: 1, Period: "год"}},
+		{name: "без периода", b: Budget{Category: "еда", Limit: 1}, wantErr: ErrInvalidPeriod},
+		{name: "неизвестный период", b: Budget{Category: "еда", Limit: 1, Period: "неделя"}, wantErr: ErrInvalidPeriod},
 		{name: "пустая категория", b: Budget{Category: "", Limit: 5000, Period: "месяц"}, wantErr: ErrEmptyCategory},
 		{name: "нулевой лимит", b: Budget{Category: "еда", Limit: 0, Period: "месяц"}, wantErr: ErrNotPositiveLimit},
 		{name: "отрицательный лимит", b: Budget{Category: "еда", Limit: -100, Period: "месяц"}, wantErr: ErrNotPositiveLimit},
@@ -66,4 +68,42 @@ func TestBudget_Validate(t *testing.T) {
 			assert.ErrorIs(t, err, tc.wantErr)
 		})
 	}
+}
+
+// границы календарного периода бюджета для даты транзакции
+func TestBudget_PeriodBounds(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name, period, date string
+		from, to           string
+		wantErr            error
+	}{
+		{name: "месяц: середина", period: PeriodMonth, date: "2026-09-15", from: "2026-09-01", to: "2026-09-30"},
+		{name: "месяц: первый день", period: PeriodMonth, date: "2026-09-01", from: "2026-09-01", to: "2026-09-30"},
+		{name: "месяц: 31 декабря", period: PeriodMonth, date: "2026-12-31", from: "2026-12-01", to: "2026-12-31"},
+		{name: "месяц: февраль високосного", period: PeriodMonth, date: "2028-02-10", from: "2028-02-01", to: "2028-02-29"},
+		{name: "месяц: февраль обычного", period: PeriodMonth, date: "2026-02-28", from: "2026-02-01", to: "2026-02-28"},
+		{name: "год", period: PeriodYear, date: "2026-07-04", from: "2026-01-01", to: "2026-12-31"},
+		{name: "неизвестный период", period: "неделя", date: "2026-07-04", wantErr: ErrInvalidPeriod},
+		{name: "плохая дата", period: PeriodMonth, date: "2026-13-01", wantErr: ErrInvalidDate},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			from, to, err := Budget{Period: tc.period}.PeriodBounds(tc.date)
+			if tc.wantErr != nil {
+				assert.ErrorIs(t, err, tc.wantErr)
+				return
+			}
+			assert.NoError(t, err)
+			assert.Equal(t, tc.from, from)
+			assert.Equal(t, tc.to, to)
+		})
+	}
+}
+
+func TestIsValidation_Period(t *testing.T) {
+	t.Parallel()
+	assert.True(t, IsValidation(Budget{Category: "еда", Limit: 1}.Validate()))
 }
